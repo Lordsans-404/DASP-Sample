@@ -2,6 +2,7 @@ export type OrderSide = 'buy' | 'sell';
 export type OrderType = 'limit' | 'market' | 'stop_limit';
 export type OrderStatus = 'open' | 'partial' | 'filled' | 'cancelled';
 export type CandleInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
+export type DataSourceKind = 'binance' | 'fx_derived' | 'simulated';
 
 export interface MarketConfig {
   id: string; // e.g. 'btcidr'
@@ -52,6 +53,7 @@ export interface TickerSnapshot {
   volBase: number;
   volQuote: number;
   sparkline: number[];
+  dataSource: DataSourceKind;
   featured?: boolean;
   isNew?: boolean;
   serverTime: number;

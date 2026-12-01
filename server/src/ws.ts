@@ -8,9 +8,20 @@ interface ClientMeta {
   subscribedPair: string | null;
   subscribedSummaries: boolean;
   userId: string | null;
+  sessionToken: string | null;
+  sessionExpiresAt: number;
 }
 
-export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine, db: DatabaseSync): WebSocketServer {
+export interface WebSocketHub {
+  wss: WebSocketServer;
+  revokeSessionToken: (token: string) => void;
+}
+
+export function attachWebSocketServer(
+  server: HttpServer,
+  engine: MatchingEngine,
+  db: DatabaseSync
+): WebSocketHub {
   const wss = new WebSocketServer({ server, path: '/ws' });
   const clients = new Set<ClientMeta>();
 
@@ -20,16 +31,54 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
     }
   };
 
+  const clearAuth = (meta: ClientMeta, notify = false): void => {
+    const wasAuthed = Boolean(meta.userId || meta.sessionToken);
+    meta.userId = null;
+    meta.sessionToken = null;
+    meta.sessionExpiresAt = 0;
+    if (notify && wasAuthed) {
+      sendSafe(meta.ws, { type: 'auth_ack', authenticated: false });
+    }
+  };
+
+  // B8: Verify stored session token is still present in DB and not expired
+  const isClientSessionValid = (meta: ClientMeta): boolean => {
+    if (!meta.userId || !meta.sessionToken) return false;
+    const now = Date.now();
+    if (meta.sessionExpiresAt > 0 && now >= meta.sessionExpiresAt) {
+      clearAuth(meta, true);
+      return false;
+    }
+    const row = db
+      .prepare(`SELECT user_id, expires_at FROM sessions WHERE token = ? AND expires_at > ?`)
+      .get(meta.sessionToken, now) as { user_id: string; expires_at: number } | undefined;
+    if (!row || row.user_id !== meta.userId) {
+      clearAuth(meta, true);
+      return false;
+    }
+    meta.sessionExpiresAt = Number(row.expires_at);
+    return true;
+  };
+
+  const revokeSessionToken = (token: string): void => {
+    for (const c of clients) {
+      if (c.sessionToken === token) {
+        clearAuth(c, true);
+      }
+    }
+  };
+
   wss.on('connection', (ws) => {
     const meta: ClientMeta = {
       ws,
       subscribedPair: null,
       subscribedSummaries: true,
       userId: null,
+      sessionToken: null,
+      sessionExpiresAt: 0,
     };
     clients.add(meta);
 
-    // Send initial market summaries & feed status immediately
     sendSafe(ws, { type: 'summaries', data: engine.getAllTickers() });
     sendSafe(ws, { type: 'feed_status', data: engine.getFeedStatus() });
 
@@ -52,8 +101,9 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
               engine.trackActivePair(ticker.tickerId);
             }
             meta.subscribedPair = ticker.tickerId;
+            const validUserId = isClientSessionValid(meta) ? meta.userId! : undefined;
             void Promise.all([
-              engine.ensureLiveDepth(ticker.tickerId, 18, meta.userId ?? undefined),
+              engine.ensureLiveDepth(ticker.tickerId, 18, validUserId),
               engine.ensureLiveTrades(ticker.tickerId, 40),
             ]).then(([book, trades]) => {
               sendSafe(ws, {
@@ -63,16 +113,29 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
                   ticker: engine.getTicker(ticker.tickerId) ?? ticker,
                   book,
                   trades,
+                  candleSources: engine.getCandleSources(ticker.tickerId),
                 },
               });
             });
           }
-        } else if (msg.action === 'auth' && msg.token) {
+        } else if (msg.action === 'auth') {
+          if (!msg.token) {
+            clearAuth(meta, true);
+            return;
+          }
           const row = db
-            .prepare(`SELECT user_id FROM sessions WHERE token = ? AND expires_at > ?`)
-            .get(msg.token, Date.now()) as { user_id: string } | undefined;
-          meta.userId = row?.user_id ?? null;
-          sendSafe(ws, { type: 'auth_ack', authenticated: Boolean(meta.userId) });
+            .prepare(`SELECT user_id, expires_at FROM sessions WHERE token = ? AND expires_at > ?`)
+            .get(msg.token, Date.now()) as { user_id: string; expires_at: number } | undefined;
+          if (row) {
+            meta.userId = row.user_id;
+            meta.sessionToken = msg.token;
+            meta.sessionExpiresAt = Number(row.expires_at);
+            sendSafe(ws, { type: 'auth_ack', authenticated: true });
+          } else {
+            clearAuth(meta, true);
+          }
+        } else if (msg.action === 'logout') {
+          clearAuth(meta, true);
         } else if (msg.action === 'subscribe_summaries') {
           meta.subscribedSummaries = msg.summaries !== false;
         }
@@ -103,22 +166,34 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
     }
   });
 
-  engine.on('pair_tick', (payload: { pairId: string; ticker: unknown; book: unknown; trade: unknown; candles: unknown }) => {
-    for (const c of clients) {
-      if (c.subscribedPair === payload.pairId) {
-        const userBook = c.userId ? engine.getOrderBook(payload.pairId, 18, c.userId) : payload.book;
-        sendSafe(c.ws, {
-          type: 'pair_tick',
-          data: { ...payload, book: userBook },
-        });
+  engine.on(
+    'pair_tick',
+    (payload: {
+      pairId: string;
+      ticker: unknown;
+      book: unknown;
+      trade?: unknown;
+      candles: unknown;
+      candleSources?: unknown;
+    }) => {
+      for (const c of clients) {
+        if (c.subscribedPair === payload.pairId) {
+          const uid = isClientSessionValid(c) ? c.userId! : undefined;
+          const userBook = uid ? engine.getOrderBook(payload.pairId, 18, uid) : payload.book;
+          sendSafe(c.ws, {
+            type: 'pair_tick',
+            data: { ...payload, book: userBook },
+          });
+        }
       }
     }
-  });
+  );
 
   engine.on('depth', (payload: { pairId: string; book: unknown }) => {
     for (const c of clients) {
       if (c.subscribedPair === payload.pairId) {
-        const userBook = c.userId ? engine.getOrderBook(payload.pairId, 18, c.userId) : payload.book;
+        const uid = isClientSessionValid(c) ? c.userId! : undefined;
+        const userBook = uid ? engine.getOrderBook(payload.pairId, 18, uid) : payload.book;
         sendSafe(c.ws, { type: 'depth', data: { pairId: payload.pairId, book: userBook } });
       }
     }
@@ -140,13 +215,14 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
     }
   });
 
+  // B8: Re-check session validity on server before sending any private user_event
   engine.on('user_event', (payload: { userId: string; kind: string; message: string; [key: string]: unknown }) => {
     for (const c of clients) {
-      if (c.userId && c.userId === payload.userId) {
+      if (c.userId && c.userId === payload.userId && isClientSessionValid(c)) {
         sendSafe(c.ws, { type: 'user_event', data: payload });
       }
     }
   });
 
-  return wss;
+  return { wss, revokeSessionToken };
 }

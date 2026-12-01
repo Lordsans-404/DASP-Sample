@@ -3,7 +3,6 @@ import { Link } from 'react-router-dom';
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
-  Copy,
   Eye,
   EyeOff,
   Landmark,
@@ -11,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { CoinBadge } from '../components/CoinBadge';
+import { SimulatedNotice } from '../components/DemoBanner';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
 import { formatCrypto, formatDateTime, formatIdr } from '../lib/format';
@@ -23,7 +23,6 @@ interface ChannelInfo {
   fee: number;
   minDeposit: number;
   eta: string;
-  vaPrefix: string;
 }
 
 interface BankInfo {
@@ -45,7 +44,6 @@ export const WalletPage: React.FC = () => {
   const [modal, setModal] = useState<{ kind: 'deposit' | 'withdraw'; asset: WalletAsset } | null>(null);
   const [amountStr, setAmountStr] = useState('');
   const [selectedChannel, setSelectedChannel] = useState('');
-  const [destination, setDestination] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const loadMetaAndTx = useCallback(async () => {
@@ -69,13 +67,12 @@ export const WalletPage: React.FC = () => {
 
   const openModal = (kind: 'deposit' | 'withdraw', asset: WalletAsset) => {
     setModal({ kind, asset });
-    setDestination('');
     if (asset.asset === 'IDR') {
       setAmountStr(kind === 'deposit' ? '10000000' : '1000000');
-      setSelectedChannel(kind === 'deposit' ? channels[0]?.id ?? 'VA_BCA' : banks[0]?.id ?? 'BCA');
+      setSelectedChannel(kind === 'deposit' ? channels[0]?.id ?? 'DEMO_BANK_A' : banks[0]?.id ?? 'DEMO_BANK_A');
     } else {
       setAmountStr(kind === 'deposit' ? '1' : String(asset.networks[0]?.minWithdraw ?? 0.01));
-      setSelectedChannel(asset.networks[0]?.id ?? 'MAINNET');
+      setSelectedChannel(asset.networks[0]?.id ?? '');
     }
   };
 
@@ -95,12 +92,12 @@ export const WalletPage: React.FC = () => {
         });
         pushToast(
           'success',
-          `${modal.asset.asset} Deposit Settled`,
-          `Credited ${
+          `Simulated ${modal.asset.asset} deposit recorded`,
+          `Added ${
             modal.asset.asset === 'IDR'
               ? formatIdr(res.transaction.netAmount)
               : `${formatCrypto(res.transaction.netAmount, 6)} ${modal.asset.asset}`
-          } (${res.transaction.referenceCode})`
+          } virtual balance; no real funds were moved (${res.transaction.referenceCode})`
         );
       } else {
         const res = await apiRequest<{ transaction: TransactionRecord }>('/api/wallets/withdraw', {
@@ -109,23 +106,23 @@ export const WalletPage: React.FC = () => {
             asset: modal.asset.asset,
             amount: Number(amountStr),
             channel: selectedChannel,
-            destination,
+            destination: 'DEMO-NO-REAL-DESTINATION',
           }),
         });
         pushToast(
           'success',
-          `${modal.asset.asset} Withdrawal Processed`,
-          `Sent ${
+          `Simulated ${modal.asset.asset} withdrawal recorded`,
+          `Deducted ${
             modal.asset.asset === 'IDR'
               ? formatIdr(res.transaction.netAmount)
               : `${formatCrypto(res.transaction.netAmount, 6)} ${modal.asset.asset}`
-          } to ${res.transaction.destination}`
+          } virtual balance; no funds were moved (${res.transaction.referenceCode})`
         );
       }
       setModal(null);
       await Promise.all([refreshWallet(), loadMetaAndTx()]);
     } catch (err) {
-      pushToast('error', 'Transaction Failed', err instanceof Error ? err.message : 'Failed');
+      pushToast('error', 'Simulated Action Failed', err instanceof Error ? err.message : 'Failed');
     } finally {
       setSubmitting(false);
     }
@@ -152,16 +149,16 @@ export const WalletPage: React.FC = () => {
     return (
       <div className="max-w-lg mx-auto px-4 py-20 text-center space-y-4">
         <Landmark className="w-10 h-10 text-[#00A8F3] mx-auto" />
-        <h1 className="font-display text-2xl font-bold text-white">Wallet &amp; IDR Banking</h1>
+        <h1 className="font-display text-2xl font-bold text-white">Virtual Demo Wallet</h1>
         <p className="text-sm text-slate-400">
-          Sign in to manage your Rupiah (IDR) Virtual Account deposits, bank withdrawals, and crypto portfolio.
+          Sign in to manage your simulated virtual IDR and crypto practice balances. No real money or transfers.
         </p>
         <div className="flex justify-center gap-3 pt-2">
           <button
             onClick={() => loginDemo()}
             className="px-5 py-2.5 rounded-xl bg-[#0ECB81] text-slate-950 font-display font-bold text-sm cursor-pointer"
           >
-            Demo Login (Rp 250 Jt)
+            Shared Demo Account (Virtual Rp 250 Jt)
           </button>
           <Link
             to="/auth"
@@ -178,11 +175,13 @@ export const WalletPage: React.FC = () => {
 
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-8 space-y-6">
-      {/* Portfolio Valuation Banner */}
+      <SimulatedNotice message="All wallet balances, deposits, and withdrawals below are virtual (fake). There are no real accounts, payment channels, or blockchain transfers." />
+
+      {/* Virtual Portfolio Valuation Banner */}
       <div className="bg-[#0C111A] border border-slate-800/80 rounded-2xl p-6 grid lg:grid-cols-12 gap-6 items-center">
         <div className="lg:col-span-6 space-y-2">
           <div className="flex items-center gap-2 text-xs text-slate-400 font-semibold uppercase tracking-wider">
-            Estimated Portfolio Value
+            Virtual Portfolio Value (Demo)
             <button
               onClick={() => setHideBalances((v) => !v)}
               className="text-slate-500 hover:text-white cursor-pointer"
@@ -194,7 +193,8 @@ export const WalletPage: React.FC = () => {
             {hideBalances ? 'Rp •••••••••' : formatIdr(wallet?.summary.totalIdr ?? 0)}
           </div>
           <div className="num text-xs text-slate-400">
-            ≈ {hideBalances ? '•••• BTC' : `${formatCrypto(wallet?.summary.totalBtc ?? 0, 6)} BTC`} · Available IDR:{' '}
+            ≈ {hideBalances ? '•••• BTC' : `${formatCrypto(wallet?.summary.totalBtc ?? 0, 6)} virtual BTC`} · Virtual
+            Available IDR:{' '}
             <span className="text-[#0ECB81] font-semibold">
               {hideBalances ? '••••' : formatIdr(wallet?.summary.availableIdr ?? 0)}
             </span>
@@ -202,20 +202,19 @@ export const WalletPage: React.FC = () => {
         </div>
 
         <div className="lg:col-span-6 flex flex-col gap-4">
-          {/* Quick IDR Actions */}
           {idrAsset && (
             <div className="flex flex-wrap gap-2.5 lg:justify-end">
               <button
                 onClick={() => openModal('deposit', idrAsset)}
                 className="px-4 py-2.5 rounded-xl bg-[#00A8F3] hover:bg-[#19B5FB] text-slate-950 font-display font-bold text-xs flex items-center gap-1.5 cursor-pointer"
               >
-                <ArrowDownToLine className="w-4 h-4" /> Deposit IDR (VA / QRIS)
+                <ArrowDownToLine className="w-4 h-4" /> Add virtual funds (demo)
               </button>
               <button
                 onClick={() => openModal('withdraw', idrAsset)}
                 className="px-4 py-2.5 rounded-xl bg-[#121926] hover:bg-slate-800 border border-slate-700 text-white font-display font-bold text-xs flex items-center gap-1.5 cursor-pointer"
               >
-                <ArrowUpFromLine className="w-4 h-4" /> Withdraw IDR to Bank
+                <ArrowUpFromLine className="w-4 h-4" /> Simulate withdrawal
               </button>
             </div>
           )}
@@ -244,10 +243,10 @@ export const WalletPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Asset Balances Table */}
+      {/* Virtual Balances Table */}
       <div className="bg-[#0C111A] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="font-display font-bold text-white text-base">Spot &amp; Fiat Balances</h2>
+          <h2 className="font-display font-bold text-white text-base">Virtual Demo Balances</h2>
           <div className="flex items-center gap-3">
             <label className="flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none">
               <input
@@ -264,7 +263,7 @@ export const WalletPage: React.FC = () => {
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter coin..."
+                placeholder="Filter asset..."
                 className="bg-[#070A0F] border border-slate-800 focus:border-[#00A8F3] rounded-lg pl-8 pr-3 py-1.5 text-xs text-white outline-none w-44"
               />
             </div>
@@ -276,10 +275,10 @@ export const WalletPage: React.FC = () => {
             <thead>
               <tr className="text-[10px] uppercase tracking-wider text-slate-500 bg-[#0A0F18] border-b border-slate-800/60">
                 <th className="py-3 px-5">Asset</th>
-                <th className="py-3 px-4 text-right">Available</th>
+                <th className="py-3 px-4 text-right">Virtual Available</th>
                 <th className="py-3 px-4 text-right hidden sm:table-cell">Locked in Orders</th>
-                <th className="py-3 px-4 text-right hidden md:table-cell">Earn Staked</th>
-                <th className="py-3 px-4 text-right">IDR Value</th>
+                <th className="py-3 px-4 text-right hidden md:table-cell">Simulated Earn</th>
+                <th className="py-3 px-4 text-right">Virtual IDR Value</th>
                 <th className="py-3 px-5 text-right">Actions</th>
               </tr>
             </thead>
@@ -313,13 +312,13 @@ export const WalletPage: React.FC = () => {
                         onClick={() => openModal('deposit', a)}
                         className="px-2.5 py-1 rounded-md bg-[#0ECB81]/14 hover:bg-[#0ECB81] text-[#0ECB81] hover:text-slate-950 font-bold cursor-pointer transition-colors"
                       >
-                        Deposit
+                        + Virtual
                       </button>
                       <button
                         onClick={() => openModal('withdraw', a)}
                         className="px-2.5 py-1 rounded-md bg-[#121926] hover:bg-slate-700 text-slate-200 font-semibold cursor-pointer transition-colors"
                       >
-                        Withdraw
+                        Sim Withdraw
                       </button>
                       {a.asset !== 'IDR' && (
                         <Link
@@ -338,10 +337,10 @@ export const WalletPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Transaction Ledger */}
+      {/* Simulated Transaction Ledger */}
       <div className="bg-[#0C111A] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-800/80">
-          <h2 className="font-display font-bold text-white text-base">Deposit, Withdrawal &amp; Earn Ledger</h2>
+          <h2 className="font-display font-bold text-white text-base">Simulated Ledger (Demo Events Only)</h2>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
@@ -350,9 +349,9 @@ export const WalletPage: React.FC = () => {
                 <th className="py-2.5 px-5">Time</th>
                 <th className="py-2.5 px-3">Type</th>
                 <th className="py-2.5 px-3">Asset</th>
-                <th className="py-2.5 px-3">Channel / Network</th>
-                <th className="py-2.5 px-3 text-right">Amount</th>
-                <th className="py-2.5 px-3 text-right">Fee</th>
+                <th className="py-2.5 px-3">Demo Channel</th>
+                <th className="py-2.5 px-3 text-right">Virtual Amount</th>
+                <th className="py-2.5 px-3 text-right">Sim Fee</th>
                 <th className="py-2.5 px-3">Reference</th>
                 <th className="py-2.5 px-5 text-right">Status</th>
               </tr>
@@ -372,8 +371,8 @@ export const WalletPage: React.FC = () => {
                   </td>
                   <td className="py-2.5 px-3 num text-slate-400">{tx.referenceCode}</td>
                   <td className="py-2.5 px-5 text-right">
-                    <span className="px-2 py-0.5 rounded bg-[#0ECB81]/15 text-[#0ECB81] font-bold uppercase text-[10px]">
-                      {tx.status}
+                    <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-bold uppercase text-[10px]">
+                      SIMULATED
                     </span>
                   </td>
                 </tr>
@@ -381,7 +380,7 @@ export const WalletPage: React.FC = () => {
               {transactions.length === 0 && (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-slate-500">
-                    No wallet transactions yet.
+                    No simulated wallet events yet.
                   </td>
                 </tr>
               )}
@@ -390,7 +389,7 @@ export const WalletPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Deposit / Withdraw Modal */}
+      {/* Add Virtual Funds / Simulate Withdrawal Modal */}
       {modal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
           <form
@@ -401,10 +400,12 @@ export const WalletPage: React.FC = () => {
               <div className="flex items-center gap-2.5">
                 <CoinBadge symbol={modal.asset.asset} color={modal.asset.color} size="sm" />
                 <div>
-                  <h3 className="font-display font-bold text-base text-white capitalize">
-                    {modal.kind} {modal.asset.asset}
+                  <h3 className="font-display font-bold text-base text-white">
+                    {modal.kind === 'deposit'
+                      ? `Add virtual funds (demo) — ${modal.asset.asset}`
+                      : `Simulate withdrawal — ${modal.asset.asset}`}
                   </h3>
-                  <p className="text-[11px] text-slate-400">{modal.asset.name}</p>
+                  <p className="text-[11px] text-slate-400">{modal.asset.name} (virtual demo balance)</p>
                 </div>
               </div>
               <button type="button" onClick={() => setModal(null)} className="text-slate-400 hover:text-white cursor-pointer">
@@ -412,14 +413,16 @@ export const WalletPage: React.FC = () => {
               </button>
             </div>
 
-            {/* Channel / Bank / Network Selector */}
+            {modal.kind === 'deposit' ? (
+              <SimulatedNotice message="SIMULATED DEPOSIT. There is no real account or address. Do not transfer anything." />
+            ) : (
+              <SimulatedNotice message="SIMULATED WITHDRAWAL. Only subtracts your virtual demo balance. No money or crypto is sent anywhere." />
+            )}
+
+            {/* Demo Channel / Network Selector */}
             <div>
               <label className="block text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1.5">
-                {modal.asset.asset === 'IDR'
-                  ? modal.kind === 'deposit'
-                    ? 'Payment Rail (Virtual Account / QRIS / E-Wallet)'
-                    : 'Destination Indonesian Bank'
-                  : 'Blockchain Network'}
+                {modal.asset.asset === 'IDR' ? 'Simulated Channel (Demo)' : 'Simulated Network Label'}
               </label>
               <select
                 value={selectedChannel}
@@ -429,67 +432,40 @@ export const WalletPage: React.FC = () => {
                 {modal.asset.asset === 'IDR' && modal.kind === 'deposit'
                   ? channels.map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name} — Fee {c.fee === 0 ? 'FREE' : `${(c.fee * 100).toFixed(1)}%`} ({c.eta})
+                        {c.name} — Sim Fee {c.fee === 0 ? '0%' : `${(c.fee * 100).toFixed(1)}%`}
                       </option>
                     ))
                   : modal.asset.asset === 'IDR' && modal.kind === 'withdraw'
                   ? banks.map((b) => (
                       <option key={b.id} value={b.id}>
-                        {b.name} — Fee {formatIdr(b.fee)}
+                        {b.name} — Sim Fee {formatIdr(b.fee)}
                       </option>
                     ))
                   : modal.asset.networks.map((n) => (
                       <option key={n.id} value={n.id}>
-                        {n.name} (Fee: {n.withdrawFee} {modal.asset.asset})
+                        {n.name} (Sim Fee: {n.withdrawFee} {modal.asset.asset})
                       </option>
                     ))}
               </select>
             </div>
 
-            {/* Generated VA Number or Crypto Deposit Address */}
-            {modal.kind === 'deposit' && (
-              <div className="bg-[#070A0F] border border-slate-800 rounded-xl p-3 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[10px] uppercase text-slate-500">
-                    {modal.asset.asset === 'IDR' ? 'Your Virtual Account Number' : `Your ${modal.asset.asset} Deposit Address`}
-                  </div>
-                  <div className="num text-xs text-[#38C6FF] font-semibold truncate mt-0.5">
-                    {modal.asset.asset === 'IDR'
-                      ? `${channels.find((c) => c.id === selectedChannel)?.vaPrefix ?? '39012'}081288991337`
-                      : `0xINDX${modal.asset.asset}7A9F42E1B8C304D6F28A1E55`}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => pushToast('info', 'Copied to clipboard')}
-                  className="p-2 rounded-lg bg-[#121926] text-slate-300 hover:text-white cursor-pointer"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
-            {/* Withdraw Destination */}
+            {/* Fixed safe demo destination for withdrawals — never ask for real accounts/addresses */}
             {modal.kind === 'withdraw' && (
-              <div>
-                <label className="block text-[11px] uppercase tracking-wider text-slate-400 font-semibold mb-1.5">
-                  {modal.asset.asset === 'IDR' ? 'Bank Account Number' : `${modal.asset.asset} Wallet Address`}
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={destination}
-                  onChange={(e) => setDestination(e.target.value)}
-                  placeholder={modal.asset.asset === 'IDR' ? 'e.g. 5210984412 (a.n. Operator)' : '0x... or bc1q...'}
-                  className="w-full num text-xs bg-[#070A0F] border border-slate-700 focus:border-[#00A8F3] rounded-xl px-3 py-2.5 text-white outline-none"
-                />
+              <div className="bg-[#070A0F] border border-slate-800 rounded-xl p-3 space-y-1">
+                <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                  Destination (Fixed Demo Target)
+                </div>
+                <div className="num text-xs text-amber-300 font-semibold">DEMO-NO-REAL-DESTINATION</div>
+                <div className="text-[11px] text-slate-500">
+                  Do not enter a real bank account number or real crypto wallet address.
+                </div>
               </div>
             )}
 
             {/* Amount */}
             <div>
               <div className="flex justify-between text-[11px] text-slate-400 mb-1.5">
-                <span className="uppercase font-semibold">Amount ({modal.asset.asset})</span>
+                <span className="uppercase font-semibold">Virtual Amount ({modal.asset.asset})</span>
                 {modal.kind === 'withdraw' && (
                   <button
                     type="button"
@@ -533,10 +509,10 @@ export const WalletPage: React.FC = () => {
               className="w-full py-3 rounded-xl bg-[#00A8F3] hover:bg-[#19B5FB] text-slate-950 font-display font-bold text-xs cursor-pointer disabled:opacity-50"
             >
               {submitting
-                ? 'Processing...'
+                ? 'Simulating...'
                 : modal.kind === 'deposit'
-                ? `Confirm & Credit ${modal.asset.asset} Deposit`
-                : `Execute ${modal.asset.asset} Withdrawal`}
+                ? `Add virtual ${modal.asset.asset} (demo)`
+                : `Simulate ${modal.asset.asset} withdrawal`}
             </button>
           </form>
         </div>

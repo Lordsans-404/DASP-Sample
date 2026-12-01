@@ -11,9 +11,10 @@ import { creditWallet, ensureWalletRow, runInTransaction } from '../db.js';
 import { MatchingEngine } from '../engine/matchingEngine.js';
 import { AuthedRequest } from '../middleware/auth.js';
 
+const MAX_DEMO_DEPOSIT_IDR = 10_000_000_000; // Rp 10B virtual cap per demo deposit request
+
 function computeAccruedReward(amount: number, apy: number, elapsedMs: number): number {
   const yearMs = 365 * 24 * 60 * 60 * 1000;
-  // Accelerated slightly for demo visibility? Keep real APY math + minimum visible accrual per minute
   return amount * (apy / 100) * (elapsedMs / yearMs);
 }
 
@@ -34,9 +35,10 @@ export function createWalletRouter(
       balMap.set(r.asset.toUpperCase(), { available: Number(r.available), locked: Number(r.locked) });
     }
 
-    // Active staked amounts per asset
     const stakedRows = db
-      .prepare(`SELECT asset, SUM(amount) AS total FROM staking_positions WHERE user_id = ? AND status = 'active' GROUP BY asset`)
+      .prepare(
+        `SELECT asset, SUM(amount) AS total FROM staking_positions WHERE user_id = ? AND status = 'active' GROUP BY asset`
+      )
       .all(req.user!.id) as { asset: string; total: number }[];
     const stakedMap = new Map<string, number>();
     for (const sr of stakedRows) {
@@ -80,6 +82,7 @@ export function createWalletRouter(
     });
 
     res.json({
+      simulated: true,
       summary: {
         totalIdr,
         totalBtc: btcIdr > 0 ? totalIdr / btcIdr : 0,
@@ -89,7 +92,7 @@ export function createWalletRouter(
     });
   });
 
-  // Deposit IDR (BCA/Mandiri/BNI/BRI VA, QRIS, GoPay, OVO, DANA) or Crypto Network
+  // Simulated demo deposit (virtual faucet with per-request cap — no real transfer)
   router.post('/wallets/deposit', requireAuth, (req: AuthedRequest, res) => {
     const { asset, amount, channel } = req.body as {
       asset?: string;
@@ -104,44 +107,61 @@ export function createWalletRouter(
       return;
     }
     if (!Number.isFinite(numAmt) || numAmt <= 0) {
-      res.status(400).json({ error: 'Valid deposit amount is required' });
+      res.status(400).json({ error: 'Valid virtual deposit amount is required' });
+      return;
+    }
+
+    // Per-request faucet cap (A4)
+    const priceIdr = engine.getAssetPriceInIdr(sym) || 1;
+    const estValueIdr = numAmt * priceIdr;
+    if (estValueIdr > MAX_DEMO_DEPOSIT_IDR) {
+      const maxAssetAmt = Number((MAX_DEMO_DEPOSIT_IDR / priceIdr).toPrecision(4));
+      res.status(400).json({
+        error: `Demo deposit exceeds per-request maximum (Rp ${MAX_DEMO_DEPOSIT_IDR.toLocaleString('id-ID')} equivalent / ~${maxAssetAmt} ${sym})`,
+      });
       return;
     }
 
     let fee = 0;
-    let channelId = channel ?? (sym === 'IDR' ? 'VA_BCA' : 'MAINNET');
-    let destination = '';
+    let channelId = channel ?? (sym === 'IDR' ? 'DEMO_BANK_A' : 'DEMO_NET');
 
     if (sym === 'IDR') {
       const ch = IDR_PAYMENT_CHANNELS.find((c) => c.id === channelId);
       if (!ch) {
-        res.status(400).json({ error: 'Invalid IDR deposit channel' });
+        res.status(400).json({ error: 'Invalid demo deposit channel' });
         return;
       }
       if (numAmt < ch.minDeposit) {
-        res.status(400).json({ error: `Minimum IDR deposit is Rp ${ch.minDeposit.toLocaleString('id-ID')}` });
+        res.status(400).json({ error: `Minimum virtual IDR deposit is Rp ${ch.minDeposit.toLocaleString('id-ID')}` });
         return;
       }
       fee = ch.fee > 0 && ch.fee < 1 ? Math.round(numAmt * ch.fee) : ch.fee;
-      destination = `${ch.vaPrefix}${req.user!.id.slice(-8).toUpperCase()}`;
     } else {
-      destination = `0xINDX${crypto.createHash('sha256').update(`${req.user!.id}:${sym}:${channelId}`).digest('hex').slice(0, 34)}`;
+      const meta = ASSET_META.get(sym)!;
+      if (channel && !meta.networks.some((n) => n.id === channel)) {
+        res.status(400).json({ error: `Invalid simulated network "${channel}" for ${sym}` });
+        return;
+      }
+      channelId = channel ?? meta.networks[0]?.id ?? 'DEMO_NET';
     }
 
+    // Never store anything resembling a real bank VA or 0x address (A3)
+    const destination = 'DEMO-NO-REAL-DESTINATION';
     const netAmount = Math.max(0, numAmt - fee);
     const txId = `tx_${crypto.randomBytes(7).toString('hex')}`;
-    const refCode = `DEP-${sym}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const refCode = `DEMO-DEP-${sym}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const now = Date.now();
 
     runInTransaction(db, () => {
       creditWallet(db, req.user!.id, sym, netAmount);
       db.prepare(
         `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-         VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?, ?, ?, 'completed', ?)`
+         VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?, ?, ?, 'simulated', ?)`
       ).run(txId, req.user!.id, sym, numAmt, fee, netAmount, channelId, destination, refCode, now);
     });
 
     res.status(201).json({
+      simulated: true,
       transaction: {
         id: txId,
         type: 'deposit',
@@ -152,15 +172,15 @@ export function createWalletRouter(
         channel: channelId,
         destination,
         referenceCode: refCode,
-        status: 'completed',
+        status: 'simulated',
         createdAt: now,
       },
     });
   });
 
-  // Withdraw IDR to Indonesian Bank or Crypto to External Address
+  // Simulated demo withdrawal (no real bank or blockchain transfer)
   router.post('/wallets/withdraw', requireAuth, (req: AuthedRequest, res) => {
-    const { asset, amount, channel, destination } = req.body as {
+    const { asset, amount, channel } = req.body as {
       asset?: string;
       amount?: number;
       channel?: string;
@@ -169,58 +189,59 @@ export function createWalletRouter(
 
     const sym = (asset ?? 'IDR').toUpperCase();
     const numAmt = Number(amount);
-    const dest = (destination ?? '').trim();
 
     if (!ASSET_META.has(sym)) {
       res.status(400).json({ error: `Unsupported asset: ${sym}` });
       return;
     }
     if (!Number.isFinite(numAmt) || numAmt <= 0) {
-      res.status(400).json({ error: 'Valid withdrawal amount is required' });
-      return;
-    }
-    if (!dest || dest.length < 6) {
-      res.status(400).json({ error: 'Valid destination account/wallet address is required' });
+      res.status(400).json({ error: 'Valid simulated withdrawal amount is required' });
       return;
     }
 
     let fee = 0;
-    let channelId = channel ?? '';
+    const channelId = (channel ?? '').trim();
 
     if (sym === 'IDR') {
       const bank = IDR_WITHDRAW_BANKS.find((b) => b.id === channelId);
       if (!bank) {
-        res.status(400).json({ error: 'Select a valid Indonesian bank' });
+        res.status(400).json({ error: 'Select a valid demo bank channel' });
         return;
       }
       if (numAmt < 100_000) {
-        res.status(400).json({ error: 'Minimum IDR withdrawal is Rp 100.000' });
+        res.status(400).json({ error: 'Minimum simulated IDR withdrawal is Rp 100.000' });
         return;
       }
       fee = bank.fee;
     } else {
+      // C1: reject invalid or missing withdrawal network with HTTP 400 (never silently fall back)
       const meta = ASSET_META.get(sym)!;
-      const net = meta.networks.find((n) => n.id === channelId) ?? meta.networks[0];
+      const net = meta.networks.find((n) => n.id === channelId);
       if (!net) {
-        res.status(400).json({ error: 'No withdrawal network available for this asset' });
+        res.status(400).json({
+          error: `Invalid withdrawal network "${channelId || '(empty)'}" for ${sym}. Allowed: ${meta.networks
+            .map((n) => n.id)
+            .join(', ')}`,
+        });
         return;
       }
-      channelId = net.id;
       if (numAmt < net.minWithdraw) {
-        res.status(400).json({ error: `Minimum withdrawal is ${net.minWithdraw} ${sym}` });
+        res.status(400).json({ error: `Minimum simulated withdrawal is ${net.minWithdraw} ${sym}` });
         return;
       }
       fee = net.withdrawFee;
     }
 
     if (numAmt <= fee) {
-      res.status(400).json({ error: `Amount must exceed network/bank fee (${fee} ${sym})` });
+      res.status(400).json({ error: `Amount must exceed simulated fee (${fee} ${sym})` });
       return;
     }
 
+    // Store safe fixed demo destination — never persist potentially real user bank/wallet details
+    const safeDestination = 'DEMO-NO-REAL-DESTINATION';
     const netAmount = numAmt - fee;
     const txId = `tx_${crypto.randomBytes(7).toString('hex')}`;
-    const refCode = `WD-${sym}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const refCode = `DEMO-WD-${sym}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const now = Date.now();
 
     try {
@@ -230,7 +251,7 @@ export function createWalletRouter(
           .prepare(`SELECT available FROM wallets WHERE user_id = ? AND asset = ?`)
           .get(req.user!.id, sym) as { available: number };
         if (bal.available + 1e-10 < numAmt) {
-          throw new Error(`Insufficient ${sym} available balance`);
+          throw new Error(`Insufficient virtual ${sym} available balance`);
         }
         db.prepare(`UPDATE wallets SET available = available - ? WHERE user_id = ? AND asset = ?`).run(
           numAmt,
@@ -239,15 +260,16 @@ export function createWalletRouter(
         );
         db.prepare(
           `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-           VALUES (?, ?, 'withdraw', ?, ?, ?, ?, ?, ?, ?, 'completed', ?)`
-        ).run(txId, req.user!.id, sym, numAmt, fee, netAmount, channelId, dest, refCode, now);
+           VALUES (?, ?, 'withdraw', ?, ?, ?, ?, ?, ?, ?, 'simulated', ?)`
+        ).run(txId, req.user!.id, sym, numAmt, fee, netAmount, channelId, safeDestination, refCode, now);
       });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Withdrawal failed' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Simulated withdrawal failed' });
       return;
     }
 
     res.status(201).json({
+      simulated: true,
       transaction: {
         id: txId,
         type: 'withdraw',
@@ -256,9 +278,9 @@ export function createWalletRouter(
         fee,
         netAmount,
         channel: channelId,
-        destination: dest,
+        destination: safeDestination,
         referenceCode: refCode,
-        status: 'completed',
+        status: 'simulated',
         createdAt: now,
       },
     });
@@ -280,15 +302,16 @@ export function createWalletRouter(
         channel: String(r.channel),
         destination: String(r.destination),
         referenceCode: String(r.reference_code),
-        status: String(r.status),
+        status: 'simulated',
         createdAt: Number(r.created_at),
       })),
     });
   });
 
-  // Indoraxx Earn / Staking
+  // Simulated Earn / Staking
   router.get('/earn/products', (_req, res) => {
     res.json({
+      simulated: true,
       products: EARN_PRODUCTS.map((p) => ({
         ...p,
         priceIdr: engine.getAssetPriceInIdr(p.asset),
@@ -327,19 +350,19 @@ export function createWalletRouter(
       };
     });
 
-    res.json({ positions });
+    res.json({ simulated: true, positions });
   });
 
   router.post('/earn/stake', requireAuth, (req: AuthedRequest, res) => {
     const { productId, amount } = req.body as { productId?: string; amount?: number };
     const product = EARN_PRODUCTS.find((p) => p.id === productId);
     if (!product) {
-      res.status(400).json({ error: 'Invalid Earn product' });
+      res.status(400).json({ error: 'Invalid simulated Earn product' });
       return;
     }
     const numAmt = Number(amount);
     if (!Number.isFinite(numAmt) || numAmt < product.minStake) {
-      res.status(400).json({ error: `Minimum stake is ${product.minStake} ${product.asset}` });
+      res.status(400).json({ error: `Minimum simulated stake is ${product.minStake} ${product.asset}` });
       return;
     }
 
@@ -354,7 +377,7 @@ export function createWalletRouter(
           .prepare(`SELECT available FROM wallets WHERE user_id = ? AND asset = ?`)
           .get(req.user!.id, product.asset) as { available: number };
         if (bal.available + 1e-10 < numAmt) {
-          throw new Error(`Insufficient ${product.asset} balance`);
+          throw new Error(`Insufficient virtual ${product.asset} balance`);
         }
         db.prepare(`UPDATE wallets SET available = available - ? WHERE user_id = ? AND asset = ?`).run(
           numAmt,
@@ -368,24 +391,24 @@ export function createWalletRouter(
 
         db.prepare(
           `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-           VALUES (?, ?, 'earn_stake', ?, ?, 0, ?, 'EARN', ?, ?, 'completed', ?)`
+           VALUES (?, ?, 'earn_stake', ?, ?, 0, ?, 'SIMULATED_EARN', 'DEMO-NO-REAL-DESTINATION', ?, 'simulated', ?)`
         ).run(
           `tx_${crypto.randomBytes(6).toString('hex')}`,
           req.user!.id,
           product.asset,
           numAmt,
           numAmt,
-          product.name,
-          `STK-${product.asset}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          `DEMO-STK-${product.asset}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
           now
         );
       });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Stake failed' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Simulated stake failed' });
       return;
     }
 
     res.status(201).json({
+      simulated: true,
       position: {
         id: posId,
         productId: product.id,
@@ -401,6 +424,7 @@ export function createWalletRouter(
     });
   });
 
+  // B1: Enforce staking lock period inside the transaction
   router.post('/earn/redeem/:id', requireAuth, (req: AuthedRequest, res) => {
     const now = Date.now();
     try {
@@ -410,6 +434,12 @@ export function createWalletRouter(
           .get(String(req.params.id), req.user!.id) as Record<string, unknown> | undefined;
         if (!row) throw new Error('Staking position not found');
         if (String(row.status) !== 'active') throw new Error('Position already redeemed');
+
+        const lockDays = Number(row.lock_days);
+        const unlocksAt = Number(row.unlocks_at);
+        if (lockDays > 0 && now < unlocksAt) {
+          throw new Error(`Position is locked until ${new Date(unlocksAt).toISOString()}`);
+        }
 
         const asset = String(row.asset);
         const amount = Number(row.amount);
@@ -426,20 +456,20 @@ export function createWalletRouter(
 
         db.prepare(
           `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-           VALUES (?, ?, 'earn_redeem', ?, ?, 0, ?, 'EARN', 'Spot Wallet', ?, 'completed', ?)`
+           VALUES (?, ?, 'earn_redeem', ?, ?, 0, ?, 'SIMULATED_EARN', 'DEMO-NO-REAL-DESTINATION', ?, 'simulated', ?)`
         ).run(
           `tx_${crypto.randomBytes(6).toString('hex')}`,
           req.user!.id,
           asset,
           totalReturn,
           totalReturn,
-          `RDM-${asset}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+          `DEMO-RDM-${asset}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
           now
         );
 
         return { id: String(row.id), asset, principal: amount, reward, totalReturn };
       });
-      res.json({ redeemed });
+      res.json({ simulated: true, redeemed });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Redeem failed' });
     }

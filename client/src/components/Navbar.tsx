@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useExchange } from '../context/ExchangeContext';
 import { formatIdr } from '../lib/format';
+import { StickyDemoStrip } from './DemoBanner';
 
 export const Navbar: React.FC = () => {
   const { user, wallet, wsConnected, feedStatus, marketMap, loginDemo, logout } = useExchange();
@@ -26,8 +27,9 @@ export const Navbar: React.FC = () => {
     }`;
 
   return (
-    <header className="sticky top-0 z-40 h-14 bg-[#070A0F]/92 backdrop-blur-md border-b border-slate-800/80">
-      <div className="max-w-[1680px] mx-auto h-full px-3 sm:px-5 flex items-center justify-between gap-3">
+    <header className="sticky top-0 z-40 bg-[#070A0F]/95 backdrop-blur-md border-b border-slate-800/80">
+      <StickyDemoStrip />
+      <div className="max-w-[1680px] mx-auto h-14 px-3 sm:px-5 flex items-center justify-between gap-3">
         {/* Brand + Primary Nav */}
         <div className="flex items-center gap-5 min-w-0">
           <Link to="/" className="flex items-center gap-2.5 shrink-0 group">
@@ -38,11 +40,16 @@ export const Navbar: React.FC = () => {
               </svg>
             </div>
             <div className="leading-none">
-              <div className="font-display font-bold text-[15px] tracking-wider text-white">
-                INDO<span className="text-[#00A8F3]">RAXX</span>
+              <div className="font-display font-bold text-[15px] tracking-wider text-white flex items-center gap-1.5">
+                <span>
+                  INDO<span className="text-[#00A8F3]">RAXX</span>
+                </span>
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-amber-300 font-bold tracking-wider">
+                  DEMO
+                </span>
               </div>
-              <div className="text-[9px] uppercase tracking-[0.18em] text-slate-500 font-semibold">
-                IDR Digital Exchange
+              <div className="text-[9px] uppercase tracking-[0.14em] text-slate-500 font-semibold">
+                Demo Trading Simulator
               </div>
             </div>
           </Link>
@@ -69,23 +76,23 @@ export const Navbar: React.FC = () => {
           </nav>
         </div>
 
-        {/* Right: Live Feed Status + BTC Ticker + User / Auth */}
+        {/* Right: Feed Status + BTC Ticker + User / Auth */}
         <div className="flex items-center gap-2.5">
           {feedStatus && (
             <div
               title={`Crypto: ${feedStatus.cryptoSource} (${feedStatus.syncedSymbols}/${feedStatus.totalMappedSymbols}) · FX: ${feedStatus.fxSource} (USD/IDR ${feedStatus.usdIdrRate})`}
               className={`hidden 2xl:flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[10px] font-semibold ${
                 feedStatus.mode === 'live'
-                  ? 'bg-[#0ECB81]/10 border-[#0ECB81]/30 text-[#0ECB81]'
+                  ? 'bg-[#00A8F3]/10 border-[#00A8F3]/30 text-[#38C6FF]'
                   : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
               }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  feedStatus.mode === 'live' ? 'bg-[#0ECB81] animate-pulse' : 'bg-amber-400'
+                  feedStatus.mode === 'live' ? 'bg-[#00A8F3]' : 'bg-amber-400'
                 }`}
               />
-              <span>{feedStatus.mode === 'live' ? 'LIVE FEED' : 'FALLBACK SIM'}</span>
+              <span>{feedStatus.mode === 'live' ? 'REF: BINANCE × FX' : 'SIMULATED DATA'}</span>
               <span className="num text-slate-300">
                 1$ = Rp {feedStatus.usdIdrRate.toLocaleString('id-ID')}
               </span>
@@ -98,8 +105,8 @@ export const Navbar: React.FC = () => {
               className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0C111A] border border-slate-800/80 hover:border-slate-700 transition-colors"
             >
               <span
-                className={`w-1.5 h-1.5 rounded-full ${wsConnected ? 'bg-[#0ECB81] animate-pulse' : 'bg-amber-500'}`}
-                title={wsConnected ? 'WebSocket Live' : 'Reconnecting'}
+                className={`w-1.5 h-1.5 rounded-full ${wsConnected ? 'bg-[#0ECB81]' : 'bg-amber-500'}`}
+                title={wsConnected ? 'WebSocket Connected' : 'Reconnecting'}
               />
               <span className="text-[11px] font-semibold text-slate-400">BTC/IDR</span>
               <span className="num text-[12px] font-semibold text-white">{formatIdr(btc.last)}</span>
@@ -120,12 +127,12 @@ export const Navbar: React.FC = () => {
                 to="/wallet"
                 className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#0C111A] border border-slate-800 hover:border-[#00A8F3]/50 transition-colors"
               >
-                <span className="text-[11px] text-slate-400">IDR</span>
+                <span className="text-[11px] text-slate-400">Virtual IDR</span>
                 <span className="num text-[12px] font-bold text-white">
                   {formatIdr(wallet?.summary.availableIdr ?? 0, { withPrefix: false })}
                 </span>
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#00A8F3]/15 text-[#38C6FF] font-bold">
-                  Deposit
+                  + Virtual
                 </span>
               </Link>
 
@@ -138,8 +145,11 @@ export const Navbar: React.FC = () => {
                 </span>
                 <span className="hidden sm:inline max-w-[96px] truncate">{user.username}</span>
                 {user.kycLevel >= 2 && (
-                  <span className="hidden lg:inline text-[9px] px-1.5 py-0.5 rounded bg-[#0ECB81]/15 text-[#0ECB81] font-bold">
-                    KYC2
+                  <span
+                    title="Demo level 2 (not a real identity check)"
+                    className="hidden lg:inline text-[9px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 font-bold"
+                  >
+                    DEMO L2
                   </span>
                 )}
               </Link>
@@ -161,7 +171,7 @@ export const Navbar: React.FC = () => {
                 onClick={() => loginDemo()}
                 className="px-3 py-1.5 rounded-lg bg-[#0ECB81]/15 hover:bg-[#0ECB81]/25 border border-[#0ECB81]/35 text-[#0ECB81] text-xs font-bold transition-colors cursor-pointer"
               >
-                Demo Login
+                Shared Demo
               </button>
               <Link
                 to="/auth"

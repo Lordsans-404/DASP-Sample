@@ -133,7 +133,7 @@ export function createTradingRouter(
     });
   });
 
-  // Price Alarms (Indodax Alarm Feature)
+  // Price Alarms (Demo Feature)
   router.get('/alarms', requireAuth, (req: AuthedRequest, res) => {
     const rows = db
       .prepare(`SELECT * FROM price_alarms WHERE user_id = ? ORDER BY triggered ASC, created_at DESC`)

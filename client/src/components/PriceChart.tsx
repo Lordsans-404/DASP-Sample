@@ -10,6 +10,13 @@ import {
   UTCTimestamp,
   createChart,
 } from 'lightweight-charts';
+import {
+  TaggedCandleSet,
+  TaggedLiveCandle,
+  applyTaggedLiveCandle,
+  isAlignedToInterval,
+  reconcileCandleHistory,
+} from '../lib/candleSeries';
 import { CandleInterval, CandleRecord, OrderBookSnapshot } from '../types';
 import { formatQuotePrice } from '../lib/format';
 
@@ -18,8 +25,9 @@ interface PriceChartProps {
   quoteAsset: 'IDR' | 'USDT';
   interval: CandleInterval;
   onIntervalChange: (iv: CandleInterval) => void;
-  candles: CandleRecord[];
-  liveCandle: CandleRecord | null;
+  candleSet: TaggedCandleSet | null;
+  candleSource: 'binance' | 'simulated';
+  liveCandle: TaggedLiveCandle | null;
   orderBook: OrderBookSnapshot | null;
 }
 
@@ -38,6 +46,18 @@ function computeMA(data: CandleRecord[], period: number): { time: UTCTimestamp; 
   return out;
 }
 
+function computeLastMA(data: CandleRecord[], period: number): { time: UTCTimestamp; value: number } | null {
+  if (data.length < period) return null;
+  let sum = 0;
+  for (let i = data.length - period; i < data.length; i++) {
+    sum += data[i].close;
+  }
+  return {
+    time: data[data.length - 1].time as UTCTimestamp,
+    value: sum / period,
+  };
+}
+
 const DepthChartView: React.FC<{ book: OrderBookSnapshot | null; quoteAsset: 'IDR' | 'USDT' }> = ({
   book,
   quoteAsset,
@@ -45,13 +65,13 @@ const DepthChartView: React.FC<{ book: OrderBookSnapshot | null; quoteAsset: 'ID
   if (!book || book.bids.length === 0 || book.asks.length === 0) {
     return (
       <div className="h-full flex items-center justify-center text-xs text-slate-500">
-        Loading market depth...
+        Loading simulated depth...
       </div>
     );
   }
 
-  const bids = [...book.bids].reverse(); // lowest -> highest bid
-  const asks = [...book.asks]; // lowest -> highest ask
+  const bids = [...book.bids].reverse();
+  const asks = [...book.asks];
   const maxTotal = Math.max(bids[0]?.total ?? 1, asks[asks.length - 1]?.total ?? 1, 1e-9);
   const minPrice = bids[0].price;
   const maxPrice = asks[asks.length - 1].price;
@@ -131,13 +151,22 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   quoteAsset,
   interval,
   onIntervalChange,
-  candles,
+  candleSet,
+  candleSource,
   liveCandle,
   orderBook,
 }) => {
   const [viewMode, setViewMode] = useState<'candles' | 'depth'>('candles');
   const [showMA, setShowMA] = useState(true);
   const [hoverOhlc, setHoverOhlc] = useState<CandleRecord | null>(null);
+  const [seriesStats, setSeriesStats] = useState({
+    pairId: '',
+    interval: '' as string,
+    count: 0,
+    lastTime: 0,
+    misaligned: 0,
+    liveUpdates: 0,
+  });
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -146,14 +175,25 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   const ma7SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const ma25SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
   const candlesMapRef = useRef<Map<number, CandleRecord>>(new Map());
+  const activeSeriesRef = useRef<TaggedCandleSet | null>(null);
+  const showMARef = useRef<boolean>(showMA);
+  showMARef.current = showMA;
+
+  const matchingCandleSet =
+    candleSet && candleSet.pairId === pairId && candleSet.interval === interval ? candleSet : null;
 
   const latestBar = useMemo(() => {
     if (hoverOhlc) return hoverOhlc;
-    if (liveCandle) return liveCandle;
-    return candles[candles.length - 1] ?? null;
-  }, [hoverOhlc, liveCandle, candles]);
+    if (liveCandle && liveCandle.pairId === pairId && liveCandle.interval === interval) {
+      return liveCandle.candle;
+    }
+    if (matchingCandleSet && matchingCandleSet.candles.length > 0) {
+      return matchingCandleSet.candles[matchingCandleSet.candles.length - 1];
+    }
+    return null;
+  }, [hoverOhlc, liveCandle, pairId, interval, matchingCandleSet]);
 
-  // Create chart once while in candles view
+  // Create chart instance once per viewMode / quoteAsset
   useEffect(() => {
     if (viewMode !== 'candles' || !containerRef.current) return;
 
@@ -262,16 +302,35 @@ export const PriceChart: React.FC<PriceChartProps> = ({
     };
   }, [viewMode, quoteAsset]);
 
-  // Populate historical dataset when pair / interval / candles change
+  // History effect: strictly validates (pairId, interval) tag, clears old series while loading, never triggered by showMA
   useEffect(() => {
-    if (viewMode !== 'candles' || !candleSeriesRef.current || !volSeriesRef.current || candles.length === 0) return;
+    if (viewMode !== 'candles' || !candleSeriesRef.current || !volSeriesRef.current) return;
 
+    const reconciled = reconcileCandleHistory(activeSeriesRef.current, candleSet, pairId, interval);
+    activeSeriesRef.current = reconciled;
+
+    if (!reconciled || reconciled.candles.length === 0) {
+      candlesMapRef.current = new Map();
+      candleSeriesRef.current.setData([]);
+      volSeriesRef.current.setData([]);
+      ma7SeriesRef.current?.setData([]);
+      ma25SeriesRef.current?.setData([]);
+      setHoverOhlc(null);
+      setSeriesStats({ pairId, interval, count: 0, lastTime: 0, misaligned: 0, liveUpdates: 0 });
+      return;
+    }
+
+    const list = reconciled.candles;
     const map = new Map<number, CandleRecord>();
-    for (const c of candles) map.set(c.time, c);
+    let misaligned = 0;
+    for (const c of list) {
+      map.set(c.time, c);
+      if (!isAlignedToInterval(c.time, interval)) misaligned++;
+    }
     candlesMapRef.current = map;
 
     candleSeriesRef.current.setData(
-      candles.map((c) => ({
+      list.map((c) => ({
         time: c.time as UTCTimestamp,
         open: c.open,
         high: c.high,
@@ -281,57 +340,113 @@ export const PriceChart: React.FC<PriceChartProps> = ({
     );
 
     volSeriesRef.current.setData(
-      candles.map((c) => ({
+      list.map((c) => ({
         time: c.time as UTCTimestamp,
         value: c.volume,
         color: c.close >= c.open ? 'rgba(14, 203, 129, 0.38)' : 'rgba(246, 70, 93, 0.38)',
       }))
     );
 
-    if (showMA) {
-      ma7SeriesRef.current?.setData(computeMA(candles, 7));
-      ma25SeriesRef.current?.setData(computeMA(candles, 25));
+    if (showMARef.current) {
+      ma7SeriesRef.current?.setData(computeMA(list, 7));
+      ma25SeriesRef.current?.setData(computeMA(list, 25));
     } else {
       ma7SeriesRef.current?.setData([]);
       ma25SeriesRef.current?.setData([]);
     }
 
-    chartRef.current?.timeScale().fitContent();
-  }, [candles, pairId, interval, showMA, viewMode]);
+    setSeriesStats((prev) => ({
+      pairId,
+      interval,
+      count: list.length,
+      lastTime: list[list.length - 1].time,
+      misaligned,
+      liveUpdates: prev.pairId === pairId && prev.interval === interval ? prev.liveUpdates : 0,
+    }));
 
-  // Incremental real-time tick update via series.update()
+    chartRef.current?.timeScale().fitContent();
+  }, [candleSet, pairId, interval, viewMode]);
+
+  // Dedicated MA toggle effect: updates ONLY MA7/MA25 from live-merged activeSeriesRef without touching candles/volume or fitContent()
+  useEffect(() => {
+    if (viewMode !== 'candles') return;
+    const list = activeSeriesRef.current?.candles ?? [];
+    if (showMA && list.length > 0) {
+      ma7SeriesRef.current?.setData(computeMA(list, 7));
+      ma25SeriesRef.current?.setData(computeMA(list, 25));
+    } else {
+      ma7SeriesRef.current?.setData([]);
+      ma25SeriesRef.current?.setData([]);
+    }
+  }, [showMA, viewMode]);
+
+  // Incremental live tick effect: refuses mismatched pairId/interval or misaligned bars, updates candles + volume + MA7/MA25
   useEffect(() => {
     if (viewMode !== 'candles' || !liveCandle || !candleSeriesRef.current || !volSeriesRef.current) return;
-    const lastLoaded = candles[candles.length - 1];
-    if (lastLoaded && liveCandle.time < lastLoaded.time) return;
 
-    candlesMapRef.current.set(liveCandle.time, liveCandle);
+    const { next, applied } = applyTaggedLiveCandle(activeSeriesRef.current, liveCandle, pairId, interval);
+    if (!applied || !next) return;
+
+    activeSeriesRef.current = next;
+    candlesMapRef.current.set(applied.time, applied);
+
     try {
       candleSeriesRef.current.update({
-        time: liveCandle.time as UTCTimestamp,
-        open: liveCandle.open,
-        high: liveCandle.high,
-        low: liveCandle.low,
-        close: liveCandle.close,
+        time: applied.time as UTCTimestamp,
+        open: applied.open,
+        high: applied.high,
+        low: applied.low,
+        close: applied.close,
       });
       volSeriesRef.current.update({
-        time: liveCandle.time as UTCTimestamp,
-        value: liveCandle.volume,
-        color: liveCandle.close >= liveCandle.open ? 'rgba(14, 203, 129, 0.38)' : 'rgba(246, 70, 93, 0.38)',
+        time: applied.time as UTCTimestamp,
+        value: applied.volume,
+        color: applied.close >= applied.open ? 'rgba(14, 203, 129, 0.38)' : 'rgba(246, 70, 93, 0.38)',
       });
+
+      if (showMARef.current) {
+        const pt7 = computeLastMA(next.candles, 7);
+        const pt25 = computeLastMA(next.candles, 25);
+        if (pt7) ma7SeriesRef.current?.update(pt7);
+        if (pt25) ma25SeriesRef.current?.update(pt25);
+      }
+
+      const misaligned = next.candles.reduce((acc, c) => acc + (isAlignedToInterval(c.time, interval) ? 0 : 1), 0);
+      setSeriesStats((prev) => ({
+        pairId,
+        interval,
+        count: next.candles.length,
+        lastTime: next.candles[next.candles.length - 1].time,
+        misaligned,
+        liveUpdates: prev.liveUpdates + 1,
+      }));
     } catch {
-      // ignore out-of-order edge ticks on interval switch
+      // ignore out-of-order edge ticks
     }
-  }, [liveCandle, candles, viewMode]);
+  }, [liveCandle, pairId, interval, viewMode]);
+
+  const isLoading = viewMode === 'candles' && !matchingCandleSet;
 
   return (
-    <div className="flex flex-col h-full bg-[#0C111A] rounded-xl border border-slate-800/80 overflow-hidden">
+    <div
+      data-testid="price-chart"
+      data-series-pair={seriesStats.pairId}
+      data-series-interval={seriesStats.interval}
+      data-bar-count={seriesStats.count}
+      data-last-bar-time={seriesStats.lastTime}
+      data-misaligned-count={seriesStats.misaligned}
+      data-live-updates={seriesStats.liveUpdates}
+      data-ma-enabled={showMA ? 'true' : 'false'}
+      data-candle-source={candleSource}
+      className="flex flex-col h-full bg-[#0C111A] rounded-xl border border-slate-800/80 overflow-hidden"
+    >
       {/* Chart Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800/80 bg-[#0A0F18]">
         <div className="flex items-center gap-1">
           {INTERVALS.map((iv) => (
             <button
               key={iv}
+              data-interval-btn={iv}
               onClick={() => onIntervalChange(iv)}
               className={`px-2 py-1 rounded text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
                 interval === iv && viewMode === 'candles'
@@ -344,6 +459,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           ))}
           <span className="mx-1 h-4 w-px bg-slate-800" />
           <button
+            data-testid="toggle-ma-btn"
             onClick={() => setShowMA((v) => !v)}
             className={`px-2 py-1 rounded text-[11px] font-semibold transition-colors cursor-pointer ${
               showMA ? 'text-amber-400 bg-amber-400/10' : 'text-slate-500 hover:text-slate-300'
@@ -351,6 +467,11 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           >
             MA 7/25
           </button>
+          {candleSource === 'simulated' && (
+            <span className="ml-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-300 text-[10px] font-bold">
+              SIMULATED CANDLES
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1 bg-[#070A0F] p-0.5 rounded-lg border border-slate-800">
@@ -373,36 +494,45 @@ export const PriceChart: React.FC<PriceChartProps> = ({
         </div>
       </div>
 
-      {/* Live OHLCV Strip */}
-      {viewMode === 'candles' && latestBar && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5 text-[11px] border-b border-slate-800/50 bg-[#0C111A]">
-          <span className="text-slate-500">
-            O <span className="num text-slate-200">{formatQuotePrice(latestBar.open, quoteAsset)}</span>
-          </span>
-          <span className="text-slate-500">
-            H <span className="num text-[#0ECB81]">{formatQuotePrice(latestBar.high, quoteAsset)}</span>
-          </span>
-          <span className="text-slate-500">
-            L <span className="num text-[#F6465D]">{formatQuotePrice(latestBar.low, quoteAsset)}</span>
-          </span>
-          <span className="text-slate-500">
-            C{' '}
-            <span
-              className={`num font-semibold ${
-                latestBar.close >= latestBar.open ? 'text-[#0ECB81]' : 'text-[#F6465D]'
-              }`}
-            >
-              {formatQuotePrice(latestBar.close, quoteAsset)}
-            </span>
-          </span>
-          <span className="text-slate-500">
-            Vol <span className="num text-slate-300">{latestBar.volume.toLocaleString('en-US', { maximumFractionDigits: 4 })}</span>
-          </span>
-          {showMA && (
-            <span className="hidden sm:inline-flex items-center gap-2 ml-auto text-[10px]">
-              <span className="text-amber-400">● MA7</span>
-              <span className="text-[#00A8F3]">● MA25</span>
-            </span>
+      {/* OHLCV Strip */}
+      {viewMode === 'candles' && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5 text-[11px] border-b border-slate-800/50 bg-[#0C111A] min-h-[28px]">
+          {latestBar ? (
+            <>
+              <span className="text-slate-500">
+                O <span className="num text-slate-200">{formatQuotePrice(latestBar.open, quoteAsset)}</span>
+              </span>
+              <span className="text-slate-500">
+                H <span className="num text-[#0ECB81]">{formatQuotePrice(latestBar.high, quoteAsset)}</span>
+              </span>
+              <span className="text-slate-500">
+                L <span className="num text-[#F6465D]">{formatQuotePrice(latestBar.low, quoteAsset)}</span>
+              </span>
+              <span className="text-slate-500">
+                C{' '}
+                <span
+                  className={`num font-semibold ${
+                    latestBar.close >= latestBar.open ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                  }`}
+                >
+                  {formatQuotePrice(latestBar.close, quoteAsset)}
+                </span>
+              </span>
+              <span className="text-slate-500">
+                Vol{' '}
+                <span className="num text-slate-300">
+                  {latestBar.volume.toLocaleString('en-US', { maximumFractionDigits: 4 })}
+                </span>
+              </span>
+              {showMA && (
+                <span className="hidden sm:inline-flex items-center gap-2 ml-auto text-[10px]">
+                  <span className="text-amber-400">● MA7</span>
+                  <span className="text-[#00A8F3]">● MA25</span>
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="text-slate-500">Loading {interval} candles...</span>
           )}
         </div>
       )}
@@ -410,7 +540,14 @@ export const PriceChart: React.FC<PriceChartProps> = ({
       {/* Main Canvas Area */}
       <div className="relative flex-1 min-h-[340px]">
         {viewMode === 'candles' ? (
-          <div ref={containerRef} className="w-full h-full" />
+          <>
+            <div ref={containerRef} className="w-full h-full" />
+            {isLoading && (
+              <div className="absolute inset-0 flex items-center justify-center bg-[#0C111A]/60 pointer-events-none text-xs text-slate-400">
+                Loading {pairId.toUpperCase()} ({interval})...
+              </div>
+            )}
+          </>
         ) : (
           <DepthChartView book={orderBook} quoteAsset={quoteAsset} />
         )}

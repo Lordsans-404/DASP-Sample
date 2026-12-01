@@ -153,7 +153,7 @@ export const MARKETS: MarketConfig[] = [
       stepSize: p.stepSize,
       priceDecimals: p.priceDecimals,
       amountDecimals: p.amountDecimals,
-      minQuoteOrder: 10_000, // Rp 10.000 minimum just like Indodax
+      minQuoteOrder: 10_000, // Rp 10.000 minimum virtual order
       minBaseOrder: p.minBaseOrder,
       volatility: s.vol ?? 0.0022,
       baseVolume24h: s.volBase,
@@ -222,37 +222,30 @@ export function resolveMarket(pairParam: string): MarketConfig | undefined {
 }
 
 export const IDR_PAYMENT_CHANNELS = [
-  { id: 'VA_BCA', name: 'BCA Virtual Account', type: 'Virtual Account', fee: 0, minDeposit: 10_000, eta: 'Instant', vaPrefix: '39012' },
-  { id: 'VA_MANDIRI', name: 'Mandiri Virtual Account', type: 'Virtual Account', fee: 0, minDeposit: 10_000, eta: 'Instant', vaPrefix: '88795' },
-  { id: 'VA_BNI', name: 'BNI Virtual Account', type: 'Virtual Account', fee: 0, minDeposit: 10_000, eta: 'Instant', vaPrefix: '82770' },
-  { id: 'VA_BRI', name: 'BRI Virtual Account', type: 'Virtual Account', fee: 0, minDeposit: 10_000, eta: 'Instant', vaPrefix: '12883' },
-  { id: 'VA_PERMATA', name: 'Permata Virtual Account', type: 'Virtual Account', fee: 0, minDeposit: 10_000, eta: 'Instant', vaPrefix: '85280' },
-  { id: 'QRIS', name: 'QRIS (All Banks & E-Wallets)', type: 'QRIS', fee: 0.007, minDeposit: 10_000, eta: 'Instant', vaPrefix: 'QRIS' },
-  { id: 'GOPAY', name: 'GoPay', type: 'E-Wallet', fee: 0.015, minDeposit: 10_000, eta: 'Instant', vaPrefix: 'GOPAY' },
-  { id: 'OVO', name: 'OVO', type: 'E-Wallet', fee: 0.015, minDeposit: 10_000, eta: 'Instant', vaPrefix: 'OVO' },
-  { id: 'DANA', name: 'DANA', type: 'E-Wallet', fee: 0.015, minDeposit: 10_000, eta: 'Instant', vaPrefix: 'DANA' },
+  { id: 'DEMO_BANK_A', name: 'Demo Bank A (Simulated Transfer)', type: 'Simulated Bank', fee: 0, minDeposit: 10_000, eta: 'Simulated' },
+  { id: 'DEMO_BANK_B', name: 'Demo Bank B (Simulated Transfer)', type: 'Simulated Bank', fee: 0, minDeposit: 10_000, eta: 'Simulated' },
+  { id: 'DEMO_BANK_C', name: 'Demo Bank C (Simulated Transfer)', type: 'Simulated Bank', fee: 0, minDeposit: 10_000, eta: 'Simulated' },
+  { id: 'DEMO_QR', name: 'Demo QR Payment (Simulated)', type: 'Simulated QR', fee: 0.007, minDeposit: 10_000, eta: 'Simulated' },
+  { id: 'DEMO_EWALLET_A', name: 'Demo E-Wallet A (Simulated)', type: 'Simulated E-Wallet', fee: 0.015, minDeposit: 10_000, eta: 'Simulated' },
+  { id: 'DEMO_EWALLET_B', name: 'Demo E-Wallet B (Simulated)', type: 'Simulated E-Wallet', fee: 0.015, minDeposit: 10_000, eta: 'Simulated' },
 ];
 
 export const IDR_WITHDRAW_BANKS = [
-  { id: 'BCA', name: 'Bank Central Asia (BCA)', fee: 12_500 },
-  { id: 'MANDIRI', name: 'Bank Mandiri', fee: 12_500 },
-  { id: 'BNI', name: 'Bank Negara Indonesia (BNI)', fee: 12_500 },
-  { id: 'BRI', name: 'Bank Rakyat Indonesia (BRI)', fee: 12_500 },
-  { id: 'CIMB', name: 'CIMB Niaga', fee: 12_500 },
-  { id: 'PERMATA', name: 'Bank Permata', fee: 12_500 },
-  { id: 'JAGO', name: 'Bank Jago', fee: 12_500 },
-  { id: 'SEABANK', name: 'SeaBank Indonesia', fee: 12_500 },
+  { id: 'DEMO_BANK_A', name: 'Demo Bank A (Simulated)', fee: 12_500 },
+  { id: 'DEMO_BANK_B', name: 'Demo Bank B (Simulated)', fee: 12_500 },
+  { id: 'DEMO_BANK_C', name: 'Demo Bank C (Simulated)', fee: 12_500 },
+  { id: 'DEMO_BANK_D', name: 'Demo Bank D (Simulated)', fee: 12_500 },
 ];
 
 export const EARN_PRODUCTS: EarnProduct[] = [
-  { id: 'earn-usdt-flex', asset: 'USDT', name: 'USDT Flexible Earn', apy: 6.8, lockDays: 0, minStake: 10, tag: 'Flexible', accentColor: '#26A17B' },
-  { id: 'earn-sol-30', asset: 'SOL', name: 'Solana Validator Staking', apy: 7.4, lockDays: 30, minStake: 0.5, tag: 'Popular', accentColor: '#14F195' },
-  { id: 'earn-eth-flex', asset: 'ETH', name: 'Ethereum Liquid Staking', apy: 4.1, lockDays: 0, minStake: 0.02, tag: 'Flexible', accentColor: '#627EEA' },
-  { id: 'earn-btc-60', asset: 'BTC', name: 'Bitcoin Vault Yield', apy: 2.8, lockDays: 60, minStake: 0.001, tag: 'Bluechip', accentColor: '#F7931A' },
-  { id: 'earn-dot-30', asset: 'DOT', name: 'Polkadot Nominator Pool', apy: 11.6, lockDays: 30, minStake: 5, tag: 'High APY', accentColor: '#E6007A' },
-  { id: 'earn-atom-30', asset: 'ATOM', name: 'Cosmos Hub Staking', apy: 13.2, lockDays: 30, minStake: 5, tag: 'High APY', accentColor: '#6F7390' },
-  { id: 'earn-sui-14', asset: 'SUI', name: 'Sui Delegated Staking', apy: 5.5, lockDays: 14, minStake: 20, tag: 'New', accentColor: '#4DA2FF' },
-  { id: 'earn-ada-flex', asset: 'ADA', name: 'Cardano Ouroboros Pool', apy: 3.9, lockDays: 0, minStake: 50, tag: 'Flexible', accentColor: '#0033AD' },
-  { id: 'earn-ton-30', asset: 'TON', name: 'TON Nominator Staking', apy: 5.2, lockDays: 30, minStake: 10, tag: 'Popular', accentColor: '#0098EA' },
-  { id: 'earn-near-30', asset: 'NEAR', name: 'NEAR Protocol Staking', apy: 8.9, lockDays: 30, minStake: 10, tag: 'High APY', accentColor: '#00EC97' },
+  { id: 'earn-usdt-flex', asset: 'USDT', name: 'Simulated USDT Flexible Earn', apy: 6.8, lockDays: 0, minStake: 10, tag: 'Flexible · Example Rate', accentColor: '#26A17B' },
+  { id: 'earn-sol-30', asset: 'SOL', name: 'Simulated SOL Locked Earn', apy: 7.4, lockDays: 30, minStake: 0.5, tag: '30d Lock · Example Rate', accentColor: '#14F195' },
+  { id: 'earn-eth-flex', asset: 'ETH', name: 'Simulated ETH Flexible Earn', apy: 4.1, lockDays: 0, minStake: 0.02, tag: 'Flexible · Example Rate', accentColor: '#627EEA' },
+  { id: 'earn-btc-60', asset: 'BTC', name: 'Simulated BTC Locked Earn', apy: 2.8, lockDays: 60, minStake: 0.001, tag: '60d Lock · Example Rate', accentColor: '#F7931A' },
+  { id: 'earn-dot-30', asset: 'DOT', name: 'Simulated DOT Locked Earn', apy: 11.6, lockDays: 30, minStake: 5, tag: '30d Lock · Example Rate', accentColor: '#E6007A' },
+  { id: 'earn-atom-30', asset: 'ATOM', name: 'Simulated ATOM Locked Earn', apy: 13.2, lockDays: 30, minStake: 5, tag: '30d Lock · Example Rate', accentColor: '#6F7390' },
+  { id: 'earn-sui-14', asset: 'SUI', name: 'Simulated SUI Locked Earn', apy: 5.5, lockDays: 14, minStake: 20, tag: '14d Lock · Example Rate', accentColor: '#4DA2FF' },
+  { id: 'earn-ada-flex', asset: 'ADA', name: 'Simulated ADA Flexible Earn', apy: 3.9, lockDays: 0, minStake: 50, tag: 'Flexible · Example Rate', accentColor: '#0033AD' },
+  { id: 'earn-ton-30', asset: 'TON', name: 'Simulated TON Locked Earn', apy: 5.2, lockDays: 30, minStake: 10, tag: '30d Lock · Example Rate', accentColor: '#0098EA' },
+  { id: 'earn-near-30', asset: 'NEAR', name: 'Simulated NEAR Locked Earn', apy: 8.9, lockDays: 30, minStake: 10, tag: '30d Lock · Example Rate', accentColor: '#00EC97' },
 ];

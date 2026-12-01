@@ -25,6 +25,7 @@ export interface PairStreamPayload {
   trade?: TradeRecord;
   trades?: TradeRecord[];
   candles?: Record<CandleInterval, CandleRecord>;
+  candleSources?: Record<CandleInterval, 'binance' | 'simulated'>;
 }
 
 interface ExchangeContextValue {
@@ -218,10 +219,14 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     };
   }, [pushToast, refreshWallet]);
 
-  // Sync auth token with active WebSocket
+  // Sync auth token with active WebSocket (and de-auth when token clears)
   useEffect(() => {
-    if (token && wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ action: 'auth', token }));
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      if (token) {
+        wsRef.current.send(JSON.stringify({ action: 'auth', token }));
+      } else {
+        wsRef.current.send(JSON.stringify({ action: 'logout' }));
+      }
     }
   }, [token]);
 
@@ -267,7 +272,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setToken(data.token);
       setUser(data.user);
       await refreshWallet();
-      pushToast('success', 'Account created', 'Rp 250.000.000 starter balance funded');
+      pushToast('success', 'Demo Account Created', 'Virtual (fake) Rp 250.000.000 demo balance added');
     },
     [pushToast, refreshWallet]
   );
@@ -278,7 +283,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setToken(data.token);
     setUser(data.user);
     await refreshWallet();
-    pushToast('success', 'Operator Demo Active', 'Funded with Rp 250.000.000 + BTC/ETH/SOL/USDT');
+    pushToast('success', 'Shared Demo Account Active', 'Virtual demo balances loaded (no real money)');
   }, [pushToast, refreshWallet]);
 
   const logout = useCallback(async () => {
@@ -287,6 +292,13 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setToken(null);
     setUser(null);
     setWallet(null);
+    // B8: Explicitly de-authenticate and reconnect WebSocket on logout
+    if (wsRef.current) {
+      if (wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ action: 'logout' }));
+      }
+      wsRef.current.close();
+    }
     pushToast('info', 'Signed out');
   }, [pushToast]);
 

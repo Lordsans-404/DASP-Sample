@@ -7,6 +7,25 @@ import { UserPublic } from '../types.js';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
+// C3: Simple sliding-window rate limiter for login/register
+const AUTH_RATE_WINDOW_MS = 60_000;
+const AUTH_RATE_MAX_ATTEMPTS = 20;
+
+function createRateLimiter() {
+  const hits = new Map<string, number[]>();
+  return (key: string): boolean => {
+    const now = Date.now();
+    const list = (hits.get(key) ?? []).filter((t) => now - t < AUTH_RATE_WINDOW_MS);
+    if (list.length >= AUTH_RATE_MAX_ATTEMPTS) {
+      hits.set(key, list);
+      return false;
+    }
+    list.push(now);
+    hits.set(key, list);
+    return true;
+  };
+}
+
 function createSession(db: DatabaseSync, userId: string, res: Response): string {
   const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
@@ -39,17 +58,24 @@ function mapUser(row: Record<string, unknown>): UserPublic {
 
 export function createAuthRouter(
   db: DatabaseSync,
-  requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void
+  requireAuth: (req: AuthedRequest, res: Response, next: () => void) => void,
+  onLogoutToken?: (token: string) => void
 ): Router {
   const router = Router();
+  const allowAuthRequest = createRateLimiter();
 
   router.post('/auth/register', (req, res) => {
-    const { email, username, password, fullName, phone } = req.body as {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!allowAuthRequest(`reg:${ip}`)) {
+      res.status(429).json({ error: 'Too many registration attempts. Please try again in a minute.' });
+      return;
+    }
+
+    const { email, username, password, fullName } = req.body as {
       email?: string;
       username?: string;
       password?: string;
       fullName?: string;
-      phone?: string;
     };
 
     const cleanEmail = (email ?? '').trim().toLowerCase();
@@ -79,22 +105,21 @@ export function createAuthRouter(
     const { hash, salt } = hashPassword(password);
     const now = Date.now();
     const displayName = (fullName ?? '').trim() || cleanUsername;
-    const cleanPhone = (phone ?? '').trim();
 
     runInTransaction(db, () => {
       db.prepare(
         `INSERT INTO users (id, email, username, password_hash, salt, full_name, phone, kyc_level, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
-      ).run(userId, cleanEmail, cleanUsername, hash, salt, displayName, cleanPhone, now);
+         VALUES (?, ?, ?, ?, ?, ?, '', 1, ?)`
+      ).run(userId, cleanEmail, cleanUsername, hash, salt, displayName, now);
 
       seedStarterBalances(db, userId);
       db.prepare(
         `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-         VALUES (?, ?, 'deposit', 'IDR', 250000000, 0, 250000000, 'VA_BCA', 'WELCOME-BONUS', ?, 'completed', ?)`
+         VALUES (?, ?, 'deposit', 'IDR', 250000000, 0, 250000000, 'DEMO_STARTER', 'DEMO-NO-REAL-DESTINATION', ?, 'simulated', ?)`
       ).run(
         `tx_${crypto.randomBytes(6).toString('hex')}`,
         userId,
-        `DEP-WELCOME-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+        `DEMO-INIT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
         now
       );
     });
@@ -107,7 +132,7 @@ export function createAuthRouter(
         email: cleanEmail,
         username: cleanUsername,
         fullName: displayName,
-        phone: cleanPhone,
+        phone: '',
         kycLevel: 1,
         createdAt: now,
       },
@@ -115,6 +140,12 @@ export function createAuthRouter(
   });
 
   router.post('/auth/login', (req, res) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!allowAuthRequest(`login:${ip}`)) {
+      res.status(429).json({ error: 'Too many login attempts. Please try again in a minute.' });
+      return;
+    }
+
     const { email, password } = req.body as { email?: string; password?: string };
     const identifier = (email ?? '').trim().toLowerCase();
     if (!identifier || !password) {
@@ -136,13 +167,13 @@ export function createAuthRouter(
     res.json({ token, user });
   });
 
-  // One-click Demo Operator Login
+  // Public shared demo account login
   router.post('/auth/demo', (_req, res) => {
     const row = db.prepare(`SELECT * FROM users WHERE email = ?`).get('demo@indoraxx.com') as
       | Record<string, unknown>
       | undefined;
     if (!row) {
-      res.status(500).json({ error: 'Demo account unavailable' });
+      res.status(500).json({ error: 'Shared demo account unavailable' });
       return;
     }
     const user = mapUser(row);
@@ -153,6 +184,7 @@ export function createAuthRouter(
   router.post('/auth/logout', (req: AuthedRequest, res) => {
     if (req.sessionToken) {
       db.prepare(`DELETE FROM sessions WHERE token = ?`).run(req.sessionToken);
+      onLogoutToken?.(req.sessionToken);
     }
     res.clearCookie('indoraxx_session', { path: '/' });
     res.json({ ok: true });
@@ -162,75 +194,43 @@ export function createAuthRouter(
     res.json({ user: req.user });
   });
 
+  // A5: Simulated demo verification — never require or accept real NIK / identity documents
   router.post('/auth/kyc', requireAuth, (req: AuthedRequest, res) => {
-    const { fullName, phone, nik } = req.body as { fullName?: string; phone?: string; nik?: string };
-    if (!nik || nik.trim().length < 12) {
-      res.status(400).json({ error: 'Valid Indonesian NIK / ID number (min 12 digits) required' });
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if ('nik' in body && body.nik !== undefined && String(body.nik).trim() !== '') {
+      res.status(400).json({
+        error: 'Do not send real identity numbers (NIK). This endpoint only toggles a simulated demo level.',
+      });
       return;
     }
-    const updatedName = (fullName ?? req.user!.fullName).trim();
-    const updatedPhone = (phone ?? req.user!.phone).trim();
-    db.prepare(`UPDATE users SET full_name = ?, phone = ?, kyc_level = 2 WHERE id = ?`).run(
-      updatedName,
-      updatedPhone,
-      req.user!.id
-    );
+
+    db.prepare(`UPDATE users SET kyc_level = 2 WHERE id = ?`).run(req.user!.id);
     res.json({
-      user: { ...req.user!, fullName: updatedName, phone: updatedPhone, kycLevel: 2 },
+      simulated: true,
+      note: 'Demo level 2 (not a real identity check)',
+      user: { ...req.user!, kycLevel: 2 },
     });
   });
 
-  // Indodax-style Trade API Keys management
-  router.get('/keys', requireAuth, (req: AuthedRequest, res) => {
-    const rows = db
-      .prepare(`SELECT id, label, api_key, secret_preview, permissions, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC`)
-      .all(req.user!.id) as Record<string, unknown>[];
+  // A6: API keys disabled honestly in demo
+  router.get('/keys', requireAuth, (_req: AuthedRequest, res) => {
     res.json({
-      keys: rows.map((r) => ({
-        id: String(r.id),
-        label: String(r.label),
-        apiKey: String(r.api_key),
-        secretPreview: String(r.secret_preview),
-        permissions: String(r.permissions).split(','),
-        createdAt: Number(r.created_at),
-      })),
+      implemented: false,
+      message: 'API keys are not implemented in this demo',
+      keys: [],
     });
   });
 
-  router.post('/keys', requireAuth, (req: AuthedRequest, res) => {
-    const { label, permissions } = req.body as { label?: string; permissions?: string[] };
-    const cleanLabel = (label ?? '').trim();
-    if (!cleanLabel) {
-      res.status(400).json({ error: 'API key label is required' });
-      return;
-    }
-    const allowed = ['view', 'trade', 'withdraw'];
-    const perms = (permissions ?? ['view', 'trade']).filter((p) => allowed.includes(p));
-    if (perms.length === 0) perms.push('view');
-
-    const id = `key_${crypto.randomBytes(6).toString('hex')}`;
-    const apiKey = `INDX-${crypto.randomBytes(12).toString('hex').toUpperCase()}`;
-    const secret = crypto.randomBytes(24).toString('hex');
-    const secretPreview = `${secret.slice(0, 6)}••••••••${secret.slice(-4)}`;
-    const now = Date.now();
-
-    db.prepare(
-      `INSERT INTO api_keys (id, user_id, label, api_key, secret_preview, permissions, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, req.user!.id, cleanLabel, apiKey, secretPreview, perms.join(','), now);
-
-    res.status(201).json({
-      key: { id, label: cleanLabel, apiKey, secret, secretPreview, permissions: perms, createdAt: now },
+  router.post('/keys', requireAuth, (_req: AuthedRequest, res) => {
+    res.status(501).json({
+      error: 'API keys are not implemented in this demo',
     });
   });
 
-  router.delete('/keys/:id', requireAuth, (req: AuthedRequest, res) => {
-    const info = db.prepare(`DELETE FROM api_keys WHERE id = ? AND user_id = ?`).run(String(req.params.id), req.user!.id);
-    if (info.changes === 0) {
-      res.status(404).json({ error: 'API key not found' });
-      return;
-    }
-    res.json({ ok: true });
+  router.delete('/keys/:id', requireAuth, (_req: AuthedRequest, res) => {
+    res.status(501).json({
+      error: 'API keys are not implemented in this demo',
+    });
   });
 
   return router;

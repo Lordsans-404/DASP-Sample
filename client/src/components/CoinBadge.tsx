@@ -36,7 +36,14 @@ export const Sparkline: React.FC<{
   height?: number;
 }> = ({ data, positive, width = 92, height = 28 }) => {
   if (!data || data.length < 2) {
-    return <div style={{ width, height }} />;
+    return (
+      <div
+        style={{ width, height }}
+        className="flex items-center justify-center text-[10px] text-slate-600 font-mono"
+      >
+        No data
+      </div>
+    );
   }
   const min = Math.min(...data);
   const max = Math.max(...data);

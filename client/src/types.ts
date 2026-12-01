@@ -22,6 +22,7 @@ export interface TickerSnapshot {
   volBase: number;
   volQuote: number;
   sparkline: number[];
+  dataSource?: 'binance' | 'fx_derived' | 'simulated';
   featured?: boolean;
   isNew?: boolean;
   serverTime: number;

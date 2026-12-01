@@ -16,7 +16,9 @@ export function createPublicRouter(engine: MatchingEngine): Router {
   router.get('/health', (_req, res) => {
     res.json({
       status: 'ok',
-      exchange: 'INDORAXX',
+      mode: 'demo',
+      simulator: true,
+      name: 'INDORAXX Demo Simulator',
       pairsCount: MARKETS.length,
       serverTime: Math.floor(Date.now() / 1000),
       fees: { maker: MAKER_FEE_RATE, taker: TAKER_FEE_RATE },
@@ -28,7 +30,6 @@ export function createPublicRouter(engine: MatchingEngine): Router {
     res.json(engine.getFeedStatus());
   });
 
-  // Indodax-compatible GET /api/pairs
   router.get('/pairs', (_req, res) => {
     res.json(
       MARKETS.map((m) => ({
@@ -54,7 +55,6 @@ export function createPublicRouter(engine: MatchingEngine): Router {
     );
   });
 
-  // Indodax-compatible GET /api/summaries (+ rich list)
   router.get('/summaries', (_req, res) => {
     const list = engine.getAllTickers();
     const tickers: Record<string, unknown> = {};
@@ -70,12 +70,14 @@ export function createPublicRouter(engine: MatchingEngine): Router {
         buy: String(t.buy),
         sell: String(t.sell),
         server_time: t.serverTime,
+        data_source: t.dataSource,
         name: `${t.name} (${t.baseAsset}/${t.quoteAsset})`,
       };
       prices_24h[t.pairId] = String(t.open24h);
     }
 
     res.json({
+      mode: 'demo',
       tickers,
       prices_24h,
       markets: list,
@@ -84,6 +86,7 @@ export function createPublicRouter(engine: MatchingEngine): Router {
 
   router.get('/meta/channels', (_req, res) => {
     res.json({
+      mode: 'demo',
       depositChannels: IDR_PAYMENT_CHANNELS,
       withdrawBanks: IDR_WITHDRAW_BANKS,
       earnProducts: EARN_PRODUCTS,
@@ -94,9 +97,8 @@ export function createPublicRouter(engine: MatchingEngine): Router {
     });
   });
 
-  // Indodax-compatible GET /api/:pair/ticker
   router.get('/:pair/ticker', (req, res) => {
-    const t = engine.getTicker(req.params.pair);
+    const t = engine.getTicker(String(req.params.pair));
     if (!t) {
       res.status(404).json({ error: 'Trading pair not found' });
       return;
@@ -111,12 +113,12 @@ export function createPublicRouter(engine: MatchingEngine): Router {
         buy: String(t.buy),
         sell: String(t.sell),
         server_time: t.serverTime,
+        data_source: t.dataSource,
       },
       snapshot: t,
     });
   });
 
-  // Indodax-compatible GET /api/:pair/depth
   router.get('/:pair/depth', async (req: AuthedRequest, res) => {
     const depth = Math.min(50, Math.max(5, Number(req.query.limit) || 18));
     const book = await engine.ensureLiveDepth(String(req.params.pair), depth, req.user?.id);
@@ -131,7 +133,6 @@ export function createPublicRouter(engine: MatchingEngine): Router {
     });
   });
 
-  // Indodax-compatible GET /api/:pair/trades
   router.get('/:pair/trades', async (req, res) => {
     const market = resolveMarket(String(req.params.pair));
     if (!market) {
@@ -146,7 +147,7 @@ export function createPublicRouter(engine: MatchingEngine): Router {
     });
   });
 
-  // OHLCV Candles for TradingView Lightweight Charts v5
+  // B4: Include explicit per-response candle dataSource ('binance' | 'simulated')
   router.get('/:pair/candles', async (req, res) => {
     const market = resolveMarket(String(req.params.pair));
     if (!market) {
@@ -155,10 +156,11 @@ export function createPublicRouter(engine: MatchingEngine): Router {
     }
     const interval = String(req.query.interval || '15m') as CandleInterval;
     const limit = Math.min(300, Math.max(20, Number(req.query.limit) || 180));
-    const candles = await engine.ensureLiveCandles(market.tickerId, interval, limit);
+    const { candles, dataSource } = await engine.ensureLiveCandlesWithSource(market.tickerId, interval, limit);
     res.json({
       pairId: market.tickerId,
       interval,
+      dataSource,
       candles,
     });
   });

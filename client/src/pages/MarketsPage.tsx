@@ -68,9 +68,10 @@ export const MarketsPage: React.FC = () => {
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-8 space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Cryptocurrency Markets</h1>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">Demo Markets Explorer</h1>
           <p className="text-xs sm:text-sm text-slate-400 mt-1">
-            Live Indonesian Rupiah (IDR) and USDT spot order books updated every second over WebSocket.
+            Reference USD(T) prices from Binance Vision converted to IDR with Frankfurter ECB FX (polled every 3 seconds
+            when live) or locally simulated fallback data. Not a real Indonesian market.
           </p>
         </div>
 
@@ -236,6 +237,16 @@ export const MarketsPage: React.FC = () => {
                             <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-semibold">
                               {m.category}
                             </span>
+                            {m.dataSource === 'simulated' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-500/18 text-amber-300 font-bold">
+                                SIMULATED
+                              </span>
+                            )}
+                            {m.dataSource === 'fx_derived' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#00A8F3]/15 text-[#38C6FF] font-bold">
+                                FX REF
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500">{m.name}</div>
                         </div>

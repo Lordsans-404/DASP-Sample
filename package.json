@@ -2,7 +2,7 @@
   "name": "indoraxx",
   "version": "1.0.0",
   "private": true,
-  "description": "INDORAXX — Indonesian Digital Asset Exchange (Full-stack Indodax rebuild in IDR)",
+  "description": "INDORAXX — Demo Simulator for IDR crypto paper-trading (no real funds or exchange services)",
   "scripts": {
     "dev": "concurrently -n API,WEB -c cyan,green \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
     "build": "npm --prefix server run build && npm --prefix client run build",

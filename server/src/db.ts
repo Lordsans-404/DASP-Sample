@@ -228,13 +228,13 @@ function seedDemoAccount(db: DatabaseSync): void {
     db.prepare(
       `INSERT INTO users (id, email, username, password_hash, salt, full_name, phone, kyc_level, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(userId, 'demo@indoraxx.com', 'operator_id', hash, salt, 'Operator Indoraxx', '+6281200001337', 2, now);
+    ).run(userId, 'demo@indoraxx.com', 'operator_id', hash, salt, 'Shared Demo Account', '', 2, now);
 
     seedStarterBalances(db, userId);
 
     db.prepare(
       `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-       VALUES (?, ?, 'deposit', 'IDR', 250000000, 0, 250000000, 'VA_BCA', '39012081200001337', 'DEP-IDR-INIT01', 'completed', ?)`
+       VALUES (?, ?, 'deposit', 'IDR', 250000000, 0, 250000000, 'DEMO_BANK_A', 'DEMO-NO-REAL-DESTINATION', 'DEMO-IDR-INIT01', 'simulated', ?)`
     ).run(`tx_${crypto.randomBytes(6).toString('hex')}`, userId, now - 3600_000);
   });
 }

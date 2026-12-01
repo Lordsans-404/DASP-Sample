@@ -1,5 +1,6 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { DemoBanner } from './components/DemoBanner';
 import { Navbar } from './components/Navbar';
 import { ToastStack } from './components/ToastStack';
 import { ExchangeProvider } from './context/ExchangeContext';
@@ -17,6 +18,7 @@ export const App: React.FC = () => {
     <BrowserRouter>
       <ExchangeProvider>
         <div className="min-h-screen flex flex-col bg-[#070A0F] text-[#E6ECF5]">
+          <DemoBanner />
           <Navbar />
           <main className="flex-1">
             <Routes>
@@ -35,10 +37,10 @@ export const App: React.FC = () => {
           <footer className="border-t border-slate-800/70 bg-[#0A0F18] py-4 px-5 text-[11px] text-slate-500">
             <div className="max-w-[1680px] mx-auto flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <span className="font-display font-bold text-slate-300">INDORAXX</span>
-                <span>· Indonesian Digital Asset Exchange (IDR Spot Matching Engine)</span>
+                <span className="font-display font-bold text-slate-300">INDORAXX DEMO SIMULATOR</span>
+                <span>· Paper-trading simulator only. Virtual balances, no real money or crypto.</span>
               </div>
-              <div className="num">59 Live Pairs · Real-Time WebSocket · SQLite Persistence</div>
+              <div className="num">Local SQLite Demo · Reference Prices / Simulated Fallback</div>
             </div>
           </footer>
           <ToastStack />

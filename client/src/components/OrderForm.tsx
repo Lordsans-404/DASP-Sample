@@ -1,18 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Wallet } from 'lucide-react';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
 import { formatCrypto, formatIdr, formatQuotePrice } from '../lib/format';
-import { OrderSide, OrderType, TickerSnapshot } from '../types';
+import { OrderBookSnapshot, OrderSide, OrderType, TickerSnapshot } from '../types';
 
 interface OrderFormProps {
   ticker: TickerSnapshot;
+  orderBook: OrderBookSnapshot | null;
   selectedPrice: number | null;
   onOrderPlaced: () => void;
 }
 
-export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onOrderPlaced }) => {
+export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selectedPrice, onOrderPlaced }) => {
   const { user, wallet, loginDemo, pushToast, refreshWallet } = useExchange();
 
   const [side, setSide] = useState<OrderSide>('buy');
@@ -23,7 +24,6 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
   const [quoteStr, setQuoteStr] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Sync default limit price when pair changes
   useEffect(() => {
     setPriceStr(String(ticker.last));
     setStopPriceStr('');
@@ -31,7 +31,6 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
     setQuoteStr('');
   }, [ticker.tickerId]);
 
-  // Populate from order book row click
   useEffect(() => {
     if (selectedPrice !== null && Number.isFinite(selectedPrice)) {
       setPriceStr(String(selectedPrice));
@@ -46,17 +45,45 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
   const quoteBal = wallet?.assets.find((a) => a.asset === ticker.quoteAsset)?.available ?? 0;
   const baseBal = wallet?.assets.find((a) => a.asset === ticker.baseAsset)?.available ?? 0;
 
-  const effPrice = orderType === 'market' ? (side === 'buy' ? ticker.sell : ticker.buy) : Number(priceStr) || 0;
+  const bestAsk = orderBook?.asks[0]?.price ?? ticker.sell;
+  const bestBid = orderBook?.bids[0]?.price ?? ticker.buy;
+
+  const limitPriceNum = Number(priceStr) || 0;
+  const effPrice = orderType === 'market' ? (side === 'buy' ? bestAsk : bestBid) : limitPriceNum;
   const numAmount = Number(amountStr) || 0;
   const numQuote = Number(quoteStr) || 0;
 
-  const estimatedTotal =
-    orderType === 'market' && side === 'buy'
-      ? numQuote
-      : effPrice * numAmount;
+  const estimatedTotal = orderType === 'market' && side === 'buy' ? numQuote : effPrice * numAmount;
 
-  const feeRate = orderType === 'limit' ? 0.0015 : 0.0025;
-  const estFeeQuote = estimatedTotal * feeRate;
+  // B6: Accurate maker/taker fee estimation for crossing vs resting Limit orders and Stop-Limit
+  const feeInfo = useMemo(() => {
+    if (orderType === 'market') {
+      return { minRate: 0.0025, maxRate: 0.0025, label: '0.25% (taker)' };
+    }
+    if (orderType === 'stop_limit') {
+      return { minRate: 0.0015, maxRate: 0.0025, label: '0.15% to 0.25%' };
+    }
+    // Limit order: check if limit price crosses the spread
+    const crosses =
+      limitPriceNum > 0 &&
+      ((side === 'buy' && limitPriceNum >= bestAsk) || (side === 'sell' && limitPriceNum <= bestBid));
+    if (!crosses) {
+      return { minRate: 0.0015, maxRate: 0.0015, label: '0.15% (maker)' };
+    }
+    // Check if crossing order could fill partly now (taker) and rest partly (maker)
+    const crossingLevels = (side === 'buy' ? orderBook?.asks ?? [] : orderBook?.bids ?? []).filter((lvl) =>
+      side === 'buy' ? lvl.price <= limitPriceNum : lvl.price >= limitPriceNum
+    );
+    const crossingLiquidity = crossingLevels.reduce((s, l) => s + l.amount, 0);
+    if (numAmount > 0 && crossingLiquidity > 0 && numAmount > crossingLiquidity) {
+      return { minRate: 0.0015, maxRate: 0.0025, label: '0.15% to 0.25%' };
+    }
+    return { minRate: 0.0025, maxRate: 0.0025, label: '0.25% (taker)' };
+  }, [orderType, side, limitPriceNum, bestAsk, bestBid, orderBook, numAmount]);
+
+  const isRangeFee = feeInfo.minRate !== feeInfo.maxRate;
+  const estFeeMin = estimatedTotal * feeInfo.minRate;
+  const estFeeMax = estimatedTotal * feeInfo.maxRate;
 
   const handleAmountChange = (val: string) => {
     setAmountStr(val);
@@ -95,7 +122,11 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
       setAmountStr(String(formattedAmt));
       if (effPrice > 0) {
         setQuoteStr(
-          String(ticker.quoteAsset === 'IDR' ? Math.floor(formattedAmt * effPrice) : Number((formattedAmt * effPrice).toFixed(4)))
+          String(
+            ticker.quoteAsset === 'IDR'
+              ? Math.floor(formattedAmt * effPrice)
+              : Number((formattedAmt * effPrice).toFixed(4))
+          )
         );
       }
     }
@@ -132,7 +163,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
 
       pushToast(
         'success',
-        `${side === 'buy' ? 'Buy' : 'Sell'} ${orderType.replace('_', '-')} ${res.order.status}`,
+        `Simulated ${side === 'buy' ? 'Buy' : 'Sell'} ${orderType.replace('_', '-')} ${res.order.status}`,
         `${formatCrypto(res.order.amount, 6)} ${ticker.baseAsset} @ ${formatQuotePrice(
           res.order.price,
           ticker.quoteAsset,
@@ -149,6 +180,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
       setSubmitting(false);
     }
   };
+
+  const fmtQuoteAmt = (v: number) =>
+    ticker.quoteAsset === 'IDR' ? formatIdr(v) : `${formatCrypto(v, 4)} USDT`;
 
   return (
     <div className="flex flex-col bg-[#0C111A] rounded-xl border border-slate-800/80 overflow-hidden">
@@ -200,15 +234,13 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
             </button>
           ))}
         </div>
-        <span className="text-[10px] text-slate-500 font-mono">
-          Fee {(feeRate * 100).toFixed(2)}%
-        </span>
+        <span className="text-[10px] text-slate-500 font-mono">Sim Fee {feeInfo.label}</span>
       </div>
 
-      {/* Available Balance Bar */}
+      {/* Virtual Available Balance Bar */}
       <div className="px-3 py-1.5 flex items-center justify-between text-[11px]">
         <span className="text-slate-400 flex items-center gap-1">
-          <Wallet className="w-3 h-3 text-slate-500" /> Avail
+          <Wallet className="w-3 h-3 text-slate-500" /> Virtual Avail
         </span>
         <div className="flex items-center gap-2">
           <span className="num text-slate-200 font-semibold">
@@ -220,14 +252,14 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
           </span>
           {user && (
             <Link to="/wallet" className="text-[10px] text-[#00A8F3] hover:underline font-semibold">
-              + Top up
+              + Virtual
             </Link>
           )}
         </div>
       </div>
 
       <form onSubmit={handleSubmit} className="p-3 pt-1 flex flex-col gap-2.5">
-        {/* Stop Trigger Price (Stop-Limit only) */}
+        {/* Stop Trigger Price (Stop-Limit only) + B5 Rule */}
         {orderType === 'stop_limit' && (
           <div>
             <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
@@ -240,12 +272,17 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
                 required
                 value={stopPriceStr}
                 onChange={(e) => setStopPriceStr(e.target.value)}
-                placeholder={String(ticker.last)}
+                placeholder={side === 'buy' ? `> ${ticker.last}` : `< ${ticker.last}`}
                 className="w-full num text-xs bg-[#070A0F] border border-slate-800 focus:border-[#00A8F3] rounded-lg px-3 py-2 pr-14 text-white outline-none"
               />
               <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-500">
                 {ticker.quoteAsset}
               </span>
+            </div>
+            <div className="text-[10px] text-amber-300/90 mt-1">
+              {side === 'buy'
+                ? `Rule: Buy stop must be strictly above last price (${formatQuotePrice(ticker.last, ticker.quoteAsset)})`
+                : `Rule: Sell stop must be strictly below last price (${formatQuotePrice(ticker.last, ticker.quoteAsset)})`}
             </div>
           </div>
         )}
@@ -266,7 +303,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
           </div>
           {orderType === 'market' ? (
             <div className="w-full text-xs bg-[#090E16] border border-slate-800/70 rounded-lg px-3 py-2 text-slate-400 flex justify-between">
-              <span>Best Market Price</span>
+              <span>Best Book Price</span>
               <span className="num text-slate-300">
                 ≈ {formatQuotePrice(effPrice, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}
               </span>
@@ -283,7 +320,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
                   const p = Number(e.target.value);
                   const a = Number(amountStr);
                   if (p > 0 && a > 0) {
-                    setQuoteStr(String(ticker.quoteAsset === 'IDR' ? Math.round(p * a) : Number((p * a).toFixed(4))));
+                    setQuoteStr(
+                      String(ticker.quoteAsset === 'IDR' ? Math.round(p * a) : Number((p * a).toFixed(4)))
+                    );
                   }
                 }}
                 className="w-full num text-xs bg-[#070A0F] border border-slate-800 focus:border-[#00A8F3] rounded-lg px-3 py-2 pr-14 text-white outline-none"
@@ -295,7 +334,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
           )}
         </div>
 
-        {/* Amount Input (hidden on Market Buy, where Total IDR is primary) */}
+        {/* Amount Input */}
         {!(orderType === 'market' && side === 'buy') && (
           <div>
             <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
@@ -318,11 +357,11 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
           </div>
         )}
 
-        {/* Total Quote Input (IDR / USDT) */}
+        {/* Total Quote Input */}
         {!(orderType === 'market' && side === 'sell') && (
           <div>
             <label className="block text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-              Total ({ticker.quoteAsset})
+              Total Virtual ({ticker.quoteAsset})
             </label>
             <div className="relative">
               <input
@@ -355,24 +394,29 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
           ))}
         </div>
 
-        {/* Fee & Estimate Summary */}
+        {/* Simulated Fee & Estimate Summary (A2 + B6) */}
         <div className="rounded-lg bg-[#090E16] border border-slate-800/70 p-2.5 text-[11px] space-y-1">
           <div className="flex justify-between text-slate-400">
-            <span>Est. Fee + Tax (PPN/PPh)</span>
+            <span>Est. simulated fee ({feeInfo.label})</span>
             <span className="num text-slate-300">
-              {ticker.quoteAsset === 'IDR'
-                ? formatIdr(estFeeQuote)
-                : `${formatCrypto(estFeeQuote, 4)} USDT`}
+              {isRangeFee ? `${fmtQuoteAmt(estFeeMin)} – ${fmtQuoteAmt(estFeeMax)}` : fmtQuoteAmt(estFeeMax)}
             </span>
           </div>
           <div className="flex justify-between text-slate-400">
-            <span>Est. {side === 'buy' ? 'Receive' : 'Payout'}</span>
+            <span>Est. Virtual {side === 'buy' ? 'Receive' : 'Payout'}</span>
             <span className="num font-semibold text-white">
               {side === 'buy'
-                ? `${formatCrypto(effPrice > 0 ? (estimatedTotal / effPrice) * (1 - feeRate) : 0, 6)} ${ticker.baseAsset}`
-                : ticker.quoteAsset === 'IDR'
-                ? formatIdr(Math.max(0, estimatedTotal - estFeeQuote))
-                : `${formatCrypto(Math.max(0, estimatedTotal - estFeeQuote), 4)} USDT`}
+                ? isRangeFee
+                  ? `${formatCrypto(effPrice > 0 ? (estimatedTotal / effPrice) * (1 - feeInfo.maxRate) : 0, 6)} – ${formatCrypto(
+                      effPrice > 0 ? (estimatedTotal / effPrice) * (1 - feeInfo.minRate) : 0,
+                      6
+                    )} ${ticker.baseAsset}`
+                  : `${formatCrypto(effPrice > 0 ? (estimatedTotal / effPrice) * (1 - feeInfo.maxRate) : 0, 6)} ${ticker.baseAsset}`
+                : isRangeFee
+                ? `${fmtQuoteAmt(Math.max(0, estimatedTotal - estFeeMax))} – ${fmtQuoteAmt(
+                    Math.max(0, estimatedTotal - estFeeMin)
+                  )}`
+                : fmtQuoteAmt(Math.max(0, estimatedTotal - estFeeMax))}
             </span>
           </div>
         </div>
@@ -389,8 +433,8 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
             }`}
           >
             {submitting
-              ? 'Submitting Order...'
-              : `${side === 'buy' ? 'Buy' : 'Sell'} ${ticker.baseAsset} (${orderType.replace('_', '-')})`}
+              ? 'Simulating Order...'
+              : `Simulate ${side === 'buy' ? 'Buy' : 'Sell'} ${ticker.baseAsset} (${orderType.replace('_', '-')})`}
           </button>
         ) : (
           <div className="flex flex-col gap-1.5">
@@ -399,16 +443,22 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, selectedPrice, onO
               onClick={() => loginDemo()}
               className="w-full py-2.5 rounded-lg bg-[#00A8F3] hover:bg-[#1DB6FC] text-slate-950 font-display font-bold text-xs cursor-pointer"
             >
-              1-Click Demo Login (Rp 250 Jt)
+              Shared Demo Account (Virtual Rp 250 Jt)
             </button>
             <Link
               to="/auth"
               className="w-full py-2 rounded-lg bg-[#121926] hover:bg-slate-800 text-slate-300 text-center text-xs font-semibold"
             >
-              Sign In or Register
+              Sign In or Create Demo Account
             </Link>
           </div>
         )}
+
+        {/* B7 Demo Simulation Note */}
+        <p className="text-[10px] text-slate-500 leading-snug pt-0.5">
+          Demo note: resting orders fill up to crossing book depth; external depth refreshes replenish simulated
+          liquidity and your orders have no real market impact.
+        </p>
       </form>
     </div>
   );

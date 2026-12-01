@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowDownUp, Activity, ShieldCheck, Zap } from 'lucide-react';
 import { CoinBadge } from '../components/CoinBadge';
+import { SimulatedNotice } from '../components/DemoBanner';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
 import { formatCrypto, formatIdr } from '../lib/format';
@@ -56,12 +57,12 @@ export const LitePage: React.FC = () => {
 
       pushToast(
         'success',
-        side === 'buy' ? `Bought ${market.baseAsset}` : `Sold ${market.baseAsset}`,
-        `${formatCrypto(res.order.amount, 6)} ${market.baseAsset} @ ${formatIdr(res.order.price)}`
+        side === 'buy' ? `Simulated Buy ${market.baseAsset}` : `Simulated Sell ${market.baseAsset}`,
+        `Virtual order: ${formatCrypto(res.order.amount, 6)} ${market.baseAsset} @ ${formatIdr(res.order.price)}`
       );
       await refreshWallet();
     } catch (err) {
-      pushToast('error', 'Instant Order Failed', err instanceof Error ? err.message : 'Failed');
+      pushToast('error', 'Simulated Order Failed', err instanceof Error ? err.message : 'Failed');
     } finally {
       setSubmitting(false);
     }
@@ -74,20 +75,20 @@ export const LitePage: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#00A8F3] uppercase tracking-wider mb-1">
-            <Zap className="w-3.5 h-3.5" /> Indoraxx Lite
+            <Zap className="w-3.5 h-3.5" /> Indoraxx Lite (Simulated)
           </div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
-            Instant Rupiah Buy &amp; Sell
+            Simulated Quick Buy &amp; Sell (Virtual IDR)
           </h1>
           <p className="text-xs sm:text-sm text-slate-400 mt-1">
-            Zero order-book complexity. Convert IDR to any digital asset at live market depth.
+            Practice converting virtual IDR and crypto against simulated order-book depth. No real money or crypto.
           </p>
         </div>
         <Link
           to={`/trade/${market.tickerId}`}
           className="px-3.5 py-2 rounded-xl bg-[#0C111A] hover:bg-[#121926] border border-slate-800 text-xs font-bold text-slate-200 flex items-center gap-1.5"
         >
-          <Activity className="w-3.5 h-3.5 text-[#00A8F3]" /> Open Pro Chart
+          <Activity className="w-3.5 h-3.5 text-[#00A8F3]" /> Open Chart Simulator
         </Link>
       </div>
 
@@ -95,6 +96,8 @@ export const LitePage: React.FC = () => {
         onSubmit={handleSubmit}
         className="bg-[#0C111A] border border-slate-800 rounded-2xl p-5 sm:p-7 space-y-5 shadow-2xl"
       >
+        <SimulatedNotice message="Simulated market order using virtual balances only. No real funds or crypto are traded." />
+
         {/* Mode Toggle */}
         <div className="grid grid-cols-2 p-1 bg-[#070A0F] rounded-xl border border-slate-800 gap-1">
           <button
@@ -107,7 +110,7 @@ export const LitePage: React.FC = () => {
               side === 'buy' ? 'bg-[#0ECB81] text-slate-950' : 'text-slate-400 hover:text-white'
             }`}
           >
-            Buy Crypto with IDR
+            Simulate Buy with Virtual IDR
           </button>
           <button
             type="button"
@@ -119,14 +122,14 @@ export const LitePage: React.FC = () => {
               side === 'sell' ? 'bg-[#F6465D] text-white' : 'text-slate-400 hover:text-white'
             }`}
           >
-            Sell Crypto to IDR
+            Simulate Sell to Virtual IDR
           </button>
         </div>
 
-        {/* Asset Selector Grid (Quick top coins + dropdown for all 50+) */}
+        {/* Asset Selector Grid */}
         <div>
           <label className="block text-[11px] uppercase tracking-wider text-slate-500 font-bold mb-2">
-            Select Digital Asset
+            Select Demo Asset
           </label>
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 mb-2.5">
             {idrMarkets.slice(0, 6).map((m) => (
@@ -171,9 +174,9 @@ export const LitePage: React.FC = () => {
         {/* Input Box */}
         <div className="bg-[#070A0F] border border-slate-800 rounded-xl p-4">
           <div className="flex justify-between text-xs text-slate-400 mb-2">
-            <span>{side === 'buy' ? 'Spend Amount (IDR)' : `Sell Amount (${market.baseAsset})`}</span>
+            <span>{side === 'buy' ? 'Spend Virtual IDR' : `Sell Virtual ${market.baseAsset}`}</span>
             <span className="num">
-              Available:{' '}
+              Virtual Available:{' '}
               <strong className="text-slate-200">
                 {side === 'buy' ? formatIdr(idrAvail) : `${formatCrypto(coinAvail, 6)} ${market.baseAsset}`}
               </strong>
@@ -232,7 +235,7 @@ export const LitePage: React.FC = () => {
         {/* Output Preview */}
         <div className="bg-[#070A0F] border border-slate-800 rounded-xl p-4">
           <div className="flex justify-between text-xs text-slate-400 mb-1">
-            <span>Estimated Receive</span>
+            <span>Estimated Virtual Receive</span>
             <span className="num">
               1 {market.baseAsset} ≈ {formatIdr(execRate)}
             </span>
@@ -242,9 +245,9 @@ export const LitePage: React.FC = () => {
           </div>
           <div className="flex items-center justify-between text-[11px] text-slate-500 mt-2 pt-2 border-t border-slate-800/70">
             <span className="flex items-center gap-1">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#00A8F3]" /> Taker Fee + Tax: 0.25% included
+              <ShieldCheck className="w-3.5 h-3.5 text-[#00A8F3]" /> Simulated taker fee: 0.25% (no tax calculated)
             </span>
-            <span>Instant Spot Settlement</span>
+            <span>Simulated Execution</span>
           </div>
         </div>
 
@@ -258,12 +261,12 @@ export const LitePage: React.FC = () => {
           }`}
         >
           {submitting
-            ? 'Settling Trade...'
+            ? 'Simulating Order...'
             : !user
-            ? '1-Click Demo Login & Continue'
+            ? 'Shared Demo Login & Continue'
             : side === 'buy'
-            ? `Instant Buy ${market.baseAsset}`
-            : `Instant Sell ${market.baseAsset} for IDR`}
+            ? `Simulate Buy ${market.baseAsset}`
+            : `Simulate Sell ${market.baseAsset} for Virtual IDR`}
         </button>
       </form>
     </div>

@@ -233,7 +233,7 @@ export class LiveMarketFeed {
     const cacheKey = `${config.tickerId}:${interval}:${limit}`;
     const cached = this.candleCache.get(cacheKey);
     if (cached && Date.now() - cached.fetchedAt < candleCacheTtlMs(interval)) {
-      return cached.data;
+      return cached.data.map((c) => ({ ...c }));
     }
 
     try {
@@ -266,8 +266,8 @@ export class LiveMarketFeed {
       }
 
       if (candles.length > 0) {
-        this.candleCache.set(cacheKey, { data: candles, fetchedAt: Date.now() });
-        return candles;
+        this.candleCache.set(cacheKey, { data: candles.map((c) => ({ ...c })), fetchedAt: Date.now() });
+        return candles.map((c) => ({ ...c }));
       }
       return null;
     } catch {

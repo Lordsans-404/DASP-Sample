@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { Bell, ChevronDown, Search, Star, Trash2, X, Zap } from 'lucide-react';
 import { CoinBadge } from '../components/CoinBadge';
@@ -7,6 +7,7 @@ import { OrderForm } from '../components/OrderForm';
 import { PriceChart } from '../components/PriceChart';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
+import { TaggedCandleSet, TaggedLiveCandle } from '../lib/candleSeries';
 import { formatCrypto, formatDateTime, formatIdr, formatQuotePrice, formatTimeHms } from '../lib/format';
 import {
   CandleInterval,
@@ -17,6 +18,18 @@ import {
   TickerSnapshot,
   TradeRecord,
 } from '../types';
+
+// B3: Pure deduplicating trade merger scoped to the active pair
+function mergeUniqueTrades(prev: TradeRecord[], incoming: TradeRecord[], pairId: string): TradeRecord[] {
+  const map = new Map<string, TradeRecord>();
+  for (const t of prev) {
+    if (t.pairId === pairId) map.set(t.id, t);
+  }
+  for (const t of incoming) {
+    if (t.pairId === pairId) map.set(t.id, t);
+  }
+  return [...map.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, 45);
+}
 
 export const TradePage: React.FC = () => {
   const { pair } = useParams<{ pair: string }>();
@@ -40,8 +53,9 @@ export const TradePage: React.FC = () => {
   const [book, setBook] = useState<OrderBookSnapshot | null>(null);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [interval, setInterval] = useState<CandleInterval>('15m');
-  const [candles, setCandles] = useState<CandleRecord[]>([]);
-  const [liveCandle, setLiveCandle] = useState<CandleRecord | null>(null);
+  const [candleSet, setCandleSet] = useState<TaggedCandleSet | null>(null);
+  const [candleSource, setCandleSource] = useState<'binance' | 'simulated'>('simulated');
+  const [liveCandle, setLiveCandle] = useState<TaggedLiveCandle | null>(null);
   const [selectedPrice, setSelectedPrice] = useState<number | null>(null);
 
   const [showPairMenu, setShowPairMenu] = useState(false);
@@ -57,16 +71,23 @@ export const TradePage: React.FC = () => {
   const [showAlarmModal, setShowAlarmModal] = useState(false);
   const [alarmPrice, setAlarmPrice] = useState('');
 
-  // Keep fallback ticker in sync with global map
+  const intervalRef = useRef<CandleInterval>(interval);
+  const candleReqIdRef = useRef<number>(0);
+  useEffect(() => {
+    intervalRef.current = interval;
+  }, [interval]);
+
   useEffect(() => {
     const found = marketMap.get(activePair);
-    if (found && !ticker) setTicker(found);
+    if (found && (!ticker || ticker.tickerId !== activePair)) setTicker(found);
   }, [marketMap, activePair, ticker]);
 
-  // Fetch initial ticker, book, trades when activePair changes
+  // Fetch initial ticker, book, trades when activePair changes; clear stale trades immediately (B3)
   useEffect(() => {
     let cancelled = false;
     setSelectedPrice(null);
+    setTrades([]);
+    setBook(null);
 
     Promise.all([
       apiRequest<{ snapshot: TickerSnapshot }>(`/api/${activePair}/ticker`),
@@ -77,7 +98,7 @@ export const TradePage: React.FC = () => {
         if (cancelled) return;
         setTicker(tRes.snapshot);
         setBook(bRes.book);
-        setTrades(trRes.trades);
+        setTrades((prev) => mergeUniqueTrades(prev, trRes.trades, activePair));
       })
       .catch(() => {
         if (!cancelled) navigate('/trade/btc_idr', { replace: true });
@@ -88,17 +109,34 @@ export const TradePage: React.FC = () => {
     };
   }, [activePair, navigate]);
 
-  // Fetch candles when pair or timeframe changes
+  // Fetch candles with explicit (pairId, interval) tagging, clearing old series immediately and ignoring late responses
   useEffect(() => {
-    let cancelled = false;
+    const reqId = ++candleReqIdRef.current;
+    const controller = new AbortController();
+    setCandleSet(null);
     setLiveCandle(null);
-    apiRequest<{ candles: CandleRecord[] }>(`/api/${activePair}/candles?interval=${interval}&limit=180`)
+
+    apiRequest<{ pairId: string; interval: CandleInterval; candles: CandleRecord[]; dataSource?: 'binance' | 'simulated' }>(
+      `/api/${activePair}/candles?interval=${interval}&limit=180`,
+      { signal: controller.signal }
+    )
       .then((res) => {
-        if (!cancelled) setCandles(res.candles);
+        if (candleReqIdRef.current !== reqId) return;
+        const src = res.dataSource ?? 'simulated';
+        setCandleSource(src);
+        setCandleSet({
+          pairId: activePair,
+          interval,
+          dataSource: src,
+          candles: res.candles,
+        });
       })
-      .catch(() => {});
+      .catch(() => {
+        // ignore aborted / stale requests
+      });
+
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [activePair, interval]);
 
@@ -131,26 +169,35 @@ export const TradePage: React.FC = () => {
     refreshUserTradingData();
   }, [refreshUserTradingData, activePair]);
 
-  // Subscribe to real-time WebSocket stream for this pair
+  // B3: Subscribe ONLY on activePair (NOT interval) and deduplicate incoming trades by ID
   useEffect(() => {
     return subscribePair(activePair, (ev) => {
+      if (ev.pairId !== activePair) return;
       if (ev.ticker) setTicker(ev.ticker);
       if (ev.book) setBook(ev.book);
       if (ev.trade) {
-        setTrades((prev) => [ev.trade!, ...prev].slice(0, 45));
+        setTrades((prev) => mergeUniqueTrades(prev, [ev.trade!], activePair));
       } else if (ev.trades && ev.trades.length > 0) {
-        setTrades((prev) => [...ev.trades!, ...prev].slice(0, 45));
+        setTrades((prev) => mergeUniqueTrades(prev, ev.trades!, activePair));
       }
-      if (ev.candles && ev.candles[interval]) {
-        setLiveCandle(ev.candles[interval]);
+      const curInterval = intervalRef.current;
+      if (ev.candleSources && ev.candleSources[curInterval]) {
+        setCandleSource(ev.candleSources[curInterval]);
+      }
+      if (ev.candles && ev.candles[curInterval]) {
+        setLiveCandle({
+          pairId: ev.pairId,
+          interval: curInterval,
+          candle: ev.candles[curInterval],
+        });
       }
     });
-  }, [activePair, interval, subscribePair]);
+  }, [activePair, subscribePair]);
 
   const handleCancelOrder = async (orderId: string) => {
     try {
       await apiRequest(`/api/orders/${orderId}`, { method: 'DELETE' });
-      pushToast('info', 'Order Cancelled', 'Locked funds returned to available balance');
+      pushToast('info', 'Order Cancelled', 'Locked virtual balance returned');
       await Promise.all([refreshUserTradingData(), refreshWallet()]);
     } catch (err) {
       pushToast('error', 'Cancel Failed', err instanceof Error ? err.message : 'Failed');
@@ -165,7 +212,15 @@ export const TradePage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({ pair: ticker.tickerId, targetPrice: Number(alarmPrice) }),
       });
-      pushToast('success', 'Price Alarm Set', `${ticker.baseAsset}/${ticker.quoteAsset} @ ${formatQuotePrice(Number(alarmPrice), ticker.quoteAsset, ticker.quoteAsset === 'IDR')}`);
+      pushToast(
+        'success',
+        'Price Alarm Set',
+        `${ticker.baseAsset}/${ticker.quoteAsset} @ ${formatQuotePrice(
+          Number(alarmPrice),
+          ticker.quoteAsset,
+          ticker.quoteAsset === 'IDR'
+        )}`
+      );
       setShowAlarmModal(false);
       setAlarmPrice('');
       refreshUserTradingData();
@@ -193,12 +248,13 @@ export const TradePage: React.FC = () => {
   if (!ticker) {
     return (
       <div className="min-h-[80vh] flex items-center justify-center text-sm text-slate-400">
-        Loading {activePair.toUpperCase()} market...
+        Loading {activePair.toUpperCase()} demo market...
       </div>
     );
   }
 
   const isFav = favorites.has(ticker.tickerId);
+  const pairSource = ticker.dataSource ?? (feedStatus?.mode === 'live' ? 'binance' : 'simulated');
 
   return (
     <div className="max-w-[1680px] mx-auto px-2.5 sm:px-4 py-2.5 space-y-2.5">
@@ -255,6 +311,11 @@ export const TradePage: React.FC = () => {
                           {m.baseAsset}
                           <span className="text-slate-500 font-normal">/{m.quoteAsset}</span>
                         </span>
+                        {m.dataSource === 'simulated' && (
+                          <span className="text-[8px] px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold">
+                            SIM
+                          </span>
+                        )}
                       </div>
                       <div className="text-right">
                         <div className="num text-slate-200">{formatQuotePrice(m.last, m.quoteAsset)}</div>
@@ -282,7 +343,7 @@ export const TradePage: React.FC = () => {
             <Star className={`w-4 h-4 ${isFav ? 'fill-amber-400 text-amber-400' : 'text-slate-500'}`} />
           </button>
 
-          {/* Live Price & Stats */}
+          {/* Price & Stats */}
           <div className="flex flex-wrap items-center gap-5 sm:gap-6">
             <div>
               <div
@@ -311,11 +372,11 @@ export const TradePage: React.FC = () => {
               </div>
             </div>
             <div className="hidden md:block">
-              <div className="text-[10px] text-slate-500 uppercase">24h Vol ({ticker.baseAsset})</div>
+              <div className="text-[10px] text-slate-500 uppercase">Ref 24h Vol ({ticker.baseAsset})</div>
               <div className="num text-xs text-slate-200 font-medium">{formatCrypto(ticker.volBase, 2)}</div>
             </div>
             <div className="hidden lg:block">
-              <div className="text-[10px] text-slate-500 uppercase">24h Vol ({ticker.quoteAsset})</div>
+              <div className="text-[10px] text-slate-500 uppercase">Ref 24h Vol ({ticker.quoteAsset})</div>
               <div className="num text-xs text-slate-200 font-medium">
                 {ticker.quoteAsset === 'IDR'
                   ? formatIdr(ticker.volQuote, { compact: true })
@@ -325,23 +386,28 @@ export const TradePage: React.FC = () => {
           </div>
         </div>
 
-        {/* Right Utilities: Feed Badge + Alarm + Lite Mode Switch */}
-        <div className="flex items-center gap-2">
-          {feedStatus && (
+        {/* Right Utilities: Honest Per-Pair Data Source Badge + Alarm + Lite Mode Switch (A2 + B4) */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-semibold ${
+              pairSource === 'binance'
+                ? 'bg-[#00A8F3]/10 border-[#00A8F3]/30 text-[#38C6FF]'
+                : pairSource === 'fx_derived'
+                ? 'bg-[#00A8F3]/10 border-[#00A8F3]/30 text-[#38C6FF]'
+                : 'bg-amber-500/12 border-amber-400/35 text-amber-300'
+            }`}
+          >
             <span
-              title={`${feedStatus.cryptoSource} + ${feedStatus.fxSource}`}
-              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-semibold ${
-                feedStatus.mode === 'live'
-                  ? 'bg-[#0ECB81]/10 border-[#0ECB81]/30 text-[#0ECB81]'
-                  : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+              className={`w-1.5 h-1.5 rounded-full ${
+                pairSource === 'simulated' ? 'bg-amber-400' : 'bg-[#00A8F3]'
               }`}
-            >
-              <span className={`w-1.5 h-1.5 rounded-full ${feedStatus.mode === 'live' ? 'bg-[#0ECB81]' : 'bg-amber-400'}`} />
-              {feedStatus.mode === 'live'
-                ? `Binance Vision · Rp ${feedStatus.usdIdrRate.toLocaleString('id-ID')}/$`
-                : 'Local Fallback'}
-            </span>
-          )}
+            />
+            {pairSource === 'binance'
+              ? `Reference: Binance price × FX (not an Indonesian market)`
+              : pairSource === 'fx_derived'
+              ? `Reference: ECB FX (simulated order book)`
+              : 'SIMULATED DATA'}
+          </span>
           {user && (
             <button
               onClick={() => {
@@ -357,7 +423,7 @@ export const TradePage: React.FC = () => {
             to="/lite"
             className="px-2.5 py-1.5 rounded-lg bg-[#00A8F3]/12 hover:bg-[#00A8F3]/22 border border-[#00A8F3]/30 text-xs font-semibold text-[#38C6FF] flex items-center gap-1"
           >
-            <Zap className="w-3.5 h-3.5" /> Switch to Lite
+            <Zap className="w-3.5 h-3.5" /> Lite Simulator
           </Link>
         </div>
       </div>
@@ -367,17 +433,18 @@ export const TradePage: React.FC = () => {
         {/* Chart Zone */}
         <div className="lg:col-span-6 xl:col-span-7 min-h-[470px]">
           <PriceChart
-            pairId={ticker.tickerId}
+            pairId={activePair}
             quoteAsset={ticker.quoteAsset}
             interval={interval}
             onIntervalChange={setInterval}
-            candles={candles}
+            candleSet={candleSet}
+            candleSource={candleSource}
             liveCandle={liveCandle}
             orderBook={book}
           />
         </div>
 
-        {/* Order Book + Live Market Trades Zone */}
+        {/* Order Book + Market Trades Zone */}
         <div className="lg:col-span-3 xl:col-span-2 min-h-[470px] flex flex-col">
           <div className="flex items-center gap-1 mb-1.5 bg-[#0C111A] p-1 rounded-lg border border-slate-800/80">
             <button
@@ -432,6 +499,7 @@ export const TradePage: React.FC = () => {
         <div className="lg:col-span-3">
           <OrderForm
             ticker={ticker}
+            orderBook={book}
             selectedPrice={selectedPrice}
             onOrderPlaced={refreshUserTradingData}
           />
@@ -445,7 +513,7 @@ export const TradePage: React.FC = () => {
             ['open', `Open Orders (${openOrders.length})`],
             ['history', `Order History (${orderHistory.length})`],
             ['trades', `My Trades (${myTrades.length})`],
-            ['balances', 'Balances'],
+            ['balances', 'Virtual Balances'],
             ['alarms', `Price Alarms (${alarms.filter((a) => !a.triggered).length})`],
           ] as const).map(([key, label]) => (
             <button
@@ -465,8 +533,8 @@ export const TradePage: React.FC = () => {
         <div className="overflow-x-auto min-h-[180px]">
           {!user ? (
             <div className="py-12 text-center text-xs text-slate-500">
-              Sign in or click <span className="text-[#0ECB81] font-semibold">Demo Login</span> to view your open
-              orders, trades, and balances.
+              Sign in or click <span className="text-[#0ECB81] font-semibold">Shared Demo</span> to practice orders
+              and view virtual balances.
             </div>
           ) : bottomTab === 'open' ? (
             <table className="w-full text-left text-xs">
@@ -513,7 +581,7 @@ export const TradePage: React.FC = () => {
                 {openOrders.length === 0 && (
                   <tr>
                     <td colSpan={9} className="py-10 text-center text-slate-500">
-                      No open orders. Place a Limit or Stop-Limit order to see it resting in the order book.
+                      No open simulated orders.
                     </td>
                   </tr>
                 )}
@@ -561,7 +629,7 @@ export const TradePage: React.FC = () => {
                 {orderHistory.length === 0 && (
                   <tr>
                     <td colSpan={8} className="py-10 text-center text-slate-500">
-                      No completed orders yet.
+                      No completed simulated orders yet.
                     </td>
                   </tr>
                 )}
@@ -577,7 +645,7 @@ export const TradePage: React.FC = () => {
                   <th className="py-2.5 px-3 text-right">Price</th>
                   <th className="py-2.5 px-3 text-right">Executed</th>
                   <th className="py-2.5 px-3 text-right">Total</th>
-                  <th className="py-2.5 px-4 text-right">Fee</th>
+                  <th className="py-2.5 px-4 text-right">Sim Fee</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/40">
@@ -597,7 +665,7 @@ export const TradePage: React.FC = () => {
                 {myTrades.length === 0 && (
                   <tr>
                     <td colSpan={7} className="py-10 text-center text-slate-500">
-                      No executed trades yet.
+                      No simulated trades yet.
                     </td>
                   </tr>
                 )}
@@ -608,10 +676,10 @@ export const TradePage: React.FC = () => {
               <thead>
                 <tr className="text-[10px] uppercase text-slate-500 border-b border-slate-800/60">
                   <th className="py-2.5 px-4">Asset</th>
-                  <th className="py-2.5 px-3 text-right">Available</th>
+                  <th className="py-2.5 px-3 text-right">Virtual Available</th>
                   <th className="py-2.5 px-3 text-right">In Orders (Locked)</th>
-                  <th className="py-2.5 px-3 text-right">Staked</th>
-                  <th className="py-2.5 px-4 text-right">Est. Value (IDR)</th>
+                  <th className="py-2.5 px-3 text-right">Simulated Earn</th>
+                  <th className="py-2.5 px-4 text-right">Virtual Value (IDR)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/40">
@@ -697,7 +765,7 @@ export const TradePage: React.FC = () => {
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display font-bold text-base text-white flex items-center gap-2">
-                <Bell className="w-4 h-4 text-amber-400" /> Set Price Alarm
+                <Bell className="w-4 h-4 text-amber-400" /> Set Price Alarm (Demo)
               </h3>
               <button type="button" onClick={() => setShowAlarmModal(false)} className="text-slate-400 hover:text-white cursor-pointer">
                 <X className="w-4 h-4" />
@@ -724,7 +792,7 @@ export const TradePage: React.FC = () => {
               type="submit"
               className="w-full py-2.5 rounded-xl bg-[#00A8F3] hover:bg-[#19B5FB] text-slate-950 font-display font-bold text-xs cursor-pointer"
             >
-              Activate Live Alarm
+              Save Price Alarm
             </button>
           </form>
         </div>
