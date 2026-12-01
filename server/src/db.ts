@@ -7,8 +7,6 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DB_PATH = path.resolve(__dirname, '../data/indoraxx.db');
 
-let dbInstance: DatabaseSync | null = null;
-
 export function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
   const actualSalt = salt ?? crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, actualSalt, 64).toString('hex');
@@ -72,6 +70,7 @@ export function initDatabase(dbPath: string = process.env.INDORAXX_DB_PATH ?? DE
       amount REAL NOT NULL,
       filled REAL NOT NULL DEFAULT 0,
       remaining REAL NOT NULL,
+      locked_remaining REAL NOT NULL DEFAULT 0,
       quote_spent REAL NOT NULL DEFAULT 0,
       fee REAL NOT NULL DEFAULT 0,
       status TEXT NOT NULL,
@@ -94,6 +93,8 @@ export function initDatabase(dbPath: string = process.env.INDORAXX_DB_PATH ?? DE
       buyer_user_id TEXT,
       seller_user_id TEXT,
       fee REAL NOT NULL DEFAULT 0,
+      buyer_fee REAL NOT NULL DEFAULT 0,
+      seller_fee REAL NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_trades_pair_time ON trades(pair_id, created_at DESC);
@@ -106,6 +107,7 @@ export function initDatabase(dbPath: string = process.env.INDORAXX_DB_PATH ?? DE
       amount REAL NOT NULL,
       fee REAL NOT NULL DEFAULT 0,
       net_amount REAL NOT NULL,
+      value_idr REAL,
       channel TEXT NOT NULL,
       destination TEXT NOT NULL DEFAULT '',
       reference_code TEXT NOT NULL,
@@ -142,29 +144,54 @@ export function initDatabase(dbPath: string = process.env.INDORAXX_DB_PATH ?? DE
       triggered_at INTEGER,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
-
-    CREATE TABLE IF NOT EXISTS api_keys (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      label TEXT NOT NULL,
-      api_key TEXT UNIQUE NOT NULL,
-      secret_preview TEXT NOT NULL,
-      permissions TEXT NOT NULL,
-      created_at INTEGER NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
   `);
 
+  runMigrations(db);
+  purgeExpiredSessions(db);
   seedDemoAccount(db);
-  dbInstance = db;
   return db;
 }
 
-export function getDb(): DatabaseSync {
-  if (!dbInstance) {
-    return initDatabase();
+function runMigrations(db: DatabaseSync): void {
+  const orderCols = (db.prepare(`PRAGMA table_info(orders)`).all() as { name: string }[]).map((c) => c.name);
+  if (!orderCols.includes('locked_remaining')) {
+    db.exec(`ALTER TABLE orders ADD COLUMN locked_remaining REAL NOT NULL DEFAULT 0`);
+    db.exec(`
+      UPDATE orders
+      SET locked_remaining = CASE
+        WHEN status IN ('open', 'partial') THEN
+          CASE WHEN side = 'buy' THEN remaining * price ELSE remaining END
+        ELSE 0
+      END
+    `);
   }
-  return dbInstance;
+
+  const tradeCols = (db.prepare(`PRAGMA table_info(trades)`).all() as { name: string }[]).map((c) => c.name);
+  if (!tradeCols.includes('buyer_fee')) {
+    db.exec(`ALTER TABLE trades ADD COLUMN buyer_fee REAL NOT NULL DEFAULT 0`);
+  }
+  if (!tradeCols.includes('seller_fee')) {
+    db.exec(`ALTER TABLE trades ADD COLUMN seller_fee REAL NOT NULL DEFAULT 0`);
+  }
+  // Backfill legacy rows that only had `fee`
+  db.exec(`
+    UPDATE trades
+    SET
+      buyer_fee = CASE WHEN buyer_user_id IS NOT NULL AND buyer_fee = 0 THEN fee ELSE buyer_fee END,
+      seller_fee = CASE WHEN seller_user_id IS NOT NULL AND seller_fee = 0 THEN fee ELSE seller_fee END
+    WHERE fee > 0 AND buyer_fee = 0 AND seller_fee = 0
+  `);
+
+  const txCols = (db.prepare(`PRAGMA table_info(transactions)`).all() as { name: string }[]).map((c) => c.name);
+  if (!txCols.includes('value_idr')) {
+    db.exec(`ALTER TABLE transactions ADD COLUMN value_idr REAL`);
+    db.exec(`UPDATE transactions SET value_idr = amount WHERE asset = 'IDR' AND value_idr IS NULL`);
+  }
+}
+
+export function purgeExpiredSessions(db: DatabaseSync, now: number = Date.now()): number {
+  const info = db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(now);
+  return Number(info.changes ?? 0);
 }
 
 export function runInTransaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -233,8 +260,8 @@ function seedDemoAccount(db: DatabaseSync): void {
     seedStarterBalances(db, userId);
 
     db.prepare(
-      `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-       VALUES (?, ?, 'deposit', 'IDR', 250000000, 0, 250000000, 'DEMO_BANK_A', 'DEMO-NO-REAL-DESTINATION', 'DEMO-IDR-INIT01', 'simulated', ?)`
+      `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, value_idr, channel, destination, reference_code, status, created_at)
+       VALUES (?, ?, 'deposit', 'IDR', 250000000, 0, 250000000, 250000000, 'DEMO_BANK_A', 'DEMO-NO-REAL-DESTINATION', 'DEMO-IDR-INIT01', 'simulated', ?)`
     ).run(`tx_${crypto.randomBytes(6).toString('hex')}`, userId, now - 3600_000);
   });
 }

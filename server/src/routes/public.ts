@@ -8,7 +8,9 @@ import {
 } from '../data/markets.js';
 import { MatchingEngine, MAKER_FEE_RATE, TAKER_FEE_RATE } from '../engine/matchingEngine.js';
 import { AuthedRequest } from '../middleware/auth.js';
-import { CandleInterval } from '../types.js';
+import { CandleInterval, toPublicTrade } from '../types.js';
+
+const VALID_CANDLE_INTERVALS = new Set<CandleInterval>(['1m', '5m', '15m', '1h', '4h', '1d']);
 
 export function createPublicRouter(engine: MatchingEngine): Router {
   const router = Router();
@@ -143,18 +145,25 @@ export function createPublicRouter(engine: MatchingEngine): Router {
     const trades = await engine.ensureLiveTrades(market.tickerId, limit);
     res.json({
       pairId: market.tickerId,
-      trades,
+      trades: trades.map(toPublicTrade),
     });
   });
 
-  // B4: Include explicit per-response candle dataSource ('binance' | 'simulated')
+  // B4 + P3-4: Include explicit per-response candle dataSource and reject invalid intervals with HTTP 400
   router.get('/:pair/candles', async (req, res) => {
     const market = resolveMarket(String(req.params.pair));
     if (!market) {
       res.status(404).json({ error: 'Trading pair not found' });
       return;
     }
-    const interval = String(req.query.interval || '15m') as CandleInterval;
+    const rawInterval = req.query.interval !== undefined ? String(req.query.interval) : '15m';
+    if (!VALID_CANDLE_INTERVALS.has(rawInterval as CandleInterval)) {
+      res.status(400).json({
+        error: `Invalid candle interval "${rawInterval}". Allowed: 1m, 5m, 15m, 1h, 4h, 1d`,
+      });
+      return;
+    }
+    const interval = rawInterval as CandleInterval;
     const limit = Math.min(300, Math.max(20, Number(req.query.limit) || 180));
     const { candles, dataSource } = await engine.ensureLiveCandlesWithSource(market.tickerId, interval, limit);
     res.json({

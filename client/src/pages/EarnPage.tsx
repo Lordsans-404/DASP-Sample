@@ -69,7 +69,8 @@ export const EarnPage: React.FC = () => {
   };
 
   const activePositions = positions.filter((p) => p.status === 'active');
-  const totalStakedIdr = activePositions.reduce((s, p) => s + p.valueIdr, 0);
+  const unavailableActivePositions = activePositions.filter((p) => p.priceUnavailable || p.valueIdr === null);
+  const totalStakedIdr = activePositions.reduce((s, p) => s + (p.valueIdr ?? 0), 0);
   const now = Date.now();
 
   return (
@@ -90,8 +91,15 @@ export const EarnPage: React.FC = () => {
         </div>
         <div className="bg-[#070A0F] border border-slate-800 rounded-xl px-5 py-3.5 text-right">
           <div className="text-[10px] uppercase tracking-wider text-slate-500 font-bold">Virtual Active Staked</div>
-          <div className="num text-xl font-bold text-[#0ECB81] mt-0.5">{formatIdr(totalStakedIdr)}</div>
-          <div className="text-[11px] text-slate-400">{activePositions.length} simulated positions</div>
+          <div className="num text-xl font-bold text-[#0ECB81] mt-0.5">
+            {activePositions.length > 0 && unavailableActivePositions.length === activePositions.length
+              ? '—'
+              : formatIdr(totalStakedIdr)}
+          </div>
+          <div className="text-[11px] text-slate-400">
+            {activePositions.length} simulated positions
+            {unavailableActivePositions.length > 0 ? ' (some prices unavailable)' : ''}
+          </div>
         </div>
       </div>
 
@@ -201,7 +209,13 @@ export const EarnPage: React.FC = () => {
                       <td className="py-3 px-3 text-right num text-slate-200">{formatCrypto(pos.amount, 6)}</td>
                       <td className="py-3 px-3 text-right num text-[#0ECB81] font-bold">{pos.apy.toFixed(1)}%</td>
                       <td className="py-3 px-3 text-right num text-[#38C6FF]">+{pos.accruedReward.toFixed(8)}</td>
-                      <td className="py-3 px-3 text-right num font-semibold text-white">{formatIdr(pos.valueIdr)}</td>
+                      <td className="py-3 px-3 text-right num font-semibold text-white">
+                        {pos.priceUnavailable || pos.valueIdr === null ? (
+                          <span className="text-slate-500 font-normal">Unavailable</span>
+                        ) : (
+                          formatIdr(pos.valueIdr)
+                        )}
+                      </td>
                       <td className="py-3 px-3 num text-slate-400">
                         {pos.lockDays === 0 ? 'Flexible' : formatDateTime(pos.unlocksAt)}
                       </td>

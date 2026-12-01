@@ -43,6 +43,10 @@ app.use(
 app.use('/api', createTradingRouter(db, engine, requireAuth));
 app.use('/api', createWalletRouter(db, engine, requireAuth));
 app.use('/api', createPublicRouter(engine));
+// P3-2: Unmatched /api paths must always return JSON 404 (never fall through to index.html)
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
 
 // Serve built React frontend in production
 const clientDist = path.resolve(__dirname, '../../client/dist');
@@ -80,9 +84,28 @@ server.listen(PORT, HOST, () => {
   );
 });
 
+// P3-1: Close WebSocket clients + server, handle second signal, and enforce forced-exit timeout
+let shuttingDown = false;
 function shutdown() {
+  if (shuttingDown) {
+    process.exit(1);
+  }
+  shuttingDown = true;
+  const forceTimer = setTimeout(() => {
+    process.exit(1);
+  }, 3000);
+  forceTimer.unref();
+
   engine.stop();
+  wsHub?.close();
+  server.closeAllConnections?.();
   server.close(() => {
+    clearTimeout(forceTimer);
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
     process.exit(0);
   });
 }

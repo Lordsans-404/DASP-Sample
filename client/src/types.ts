@@ -1,6 +1,8 @@
 export type OrderSide = 'buy' | 'sell';
 export type OrderType = 'limit' | 'market' | 'stop_limit';
 export type CandleInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
+export type DataSourceKind = 'binance' | 'fx_derived' | 'simulated' | 'stale' | 'unavailable';
+export type CandleSourceKind = 'binance' | 'simulated' | 'stale' | 'unavailable';
 
 export interface TickerSnapshot {
   pairId: string;
@@ -22,7 +24,7 @@ export interface TickerSnapshot {
   volBase: number;
   volQuote: number;
   sparkline: number[];
-  dataSource?: 'binance' | 'fx_derived' | 'simulated';
+  dataSource?: DataSourceKind;
   featured?: boolean;
   isNew?: boolean;
   serverTime: number;
@@ -101,8 +103,9 @@ export interface WalletAsset {
   locked: number;
   staked: number;
   total: number;
-  priceIdr: number;
-  valueIdr: number;
+  priceIdr: number | null;
+  valueIdr: number | null;
+  priceUnavailable?: boolean;
   changePercent24h: number;
   networks: {
     id: string;
@@ -116,8 +119,10 @@ export interface WalletAsset {
 export interface WalletResponse {
   summary: {
     totalIdr: number;
-    totalBtc: number;
+    totalBtc: number | null;
     availableIdr: number;
+    hasUnavailablePrices?: boolean;
+    unavailableAssets?: string[];
   };
   assets: WalletAsset[];
 }
@@ -145,7 +150,7 @@ export interface EarnProduct {
   minStake: number;
   tag: string;
   accentColor: string;
-  priceIdr?: number;
+  priceIdr?: number | null;
 }
 
 export interface StakingPosition {
@@ -156,7 +161,8 @@ export interface StakingPosition {
   apy: number;
   lockDays: number;
   accruedReward: number;
-  valueIdr: number;
+  valueIdr: number | null;
+  priceUnavailable?: boolean;
   status: 'active' | 'redeemed';
   startedAt: number;
   unlocksAt: number;
@@ -172,26 +178,20 @@ export interface PriceAlarm {
   triggeredAt: number | null;
 }
 
-export interface ApiKeyItem {
-  id: string;
-  label: string;
-  apiKey: string;
-  secret?: string;
-  secretPreview: string;
-  permissions: string[];
-  createdAt: number;
-}
-
 export interface LiveFeedStatus {
   enabled: boolean;
   mode: 'live' | 'fallback' | 'disabled';
+  fxStatus?: 'live' | 'stale' | 'fallback' | 'error' | 'disabled';
   cryptoSource: string;
   fxSource: string;
   usdIdrRate: number;
   fxDate: string | null;
   syncedSymbols: number;
+  staleSymbols?: number;
   totalMappedSymbols: number;
   lastTickerSyncAt: number | null;
   lastFxSyncAt: number | null;
+  fxError?: string | null;
+  tickerError?: string | null;
   lastError: string | null;
 }

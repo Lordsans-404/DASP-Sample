@@ -16,9 +16,17 @@ import { SimulatedNotice } from '../components/DemoBanner';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
 import { formatCrypto, formatIdr } from '../lib/format';
+import {
+  computeDisplayedVolume24hIdr,
+  formatMarketVolume,
+  getOrderBlockedReason,
+  getUiFeedState,
+  isOrderSubmissionBlocked,
+  isPairUnavailable,
+} from '../lib/uiLogic';
 
 export const HomePage: React.FC = () => {
-  const { markets, feedStatus, user, loginDemo, pushToast, refreshWallet } = useExchange();
+  const { markets, feedStatus, user, loginDemo, pushToast, beginLocalOrderRequest, refreshWallet } = useExchange();
   const navigate = useNavigate();
 
   const [tab, setTab] = useState<'hot' | 'gainers' | 'volume' | 'new'>('hot');
@@ -26,7 +34,7 @@ export const HomePage: React.FC = () => {
   const [quickIdr, setQuickIdr] = useState<string>('1000000');
   const [buying, setBuying] = useState(false);
 
-  const isLiveFeed = feedStatus?.mode === 'live';
+  const feedState = getUiFeedState(feedStatus);
   const idrMarkets = useMemo(() => markets.filter((m) => m.quoteAsset === 'IDR'), [markets]);
   const selectedMarket = useMemo(
     () => idrMarkets.find((m) => m.tickerId === quickAsset) ?? idrMarkets[0],
@@ -34,8 +42,8 @@ export const HomePage: React.FC = () => {
   );
 
   const totalVol24hIdr = useMemo(
-    () => idrMarkets.reduce((sum, m) => sum + m.volQuote, 0),
-    [idrMarkets]
+    () => computeDisplayedVolume24hIdr(idrMarkets, feedState),
+    [idrMarkets, feedState]
   );
 
   const boardList = useMemo(() => {
@@ -49,23 +57,29 @@ export const HomePage: React.FC = () => {
   const topStrip = useMemo(() => idrMarkets.slice(0, 6), [idrMarkets]);
 
   const numIdr = Number(quickIdr) || 0;
-  const estCrypto = selectedMarket && selectedMarket.sell > 0 ? (numIdr / selectedMarket.sell) * 0.9975 : 0;
+  const quickBuyUnavailable = isPairUnavailable(selectedMarket);
+  const quickBuyBlocked = isOrderSubmissionBlocked(selectedMarket);
+  const quickBuyBlockedReason = getOrderBlockedReason(selectedMarket);
+  const estCrypto =
+    selectedMarket && !quickBuyUnavailable && selectedMarket.sell > 0 ? (numIdr / selectedMarket.sell) * 0.9975 : 0;
 
   const handleQuickBuy = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedMarket) return;
+    if (!selectedMarket || quickBuyBlocked) return;
     if (!user) {
       await loginDemo();
     }
     setBuying(true);
     try {
-      const res = await apiRequest<{ order: { amount: number; price: number } }>('/api/orders', {
+      const clientOrderId = beginLocalOrderRequest();
+      const res = await apiRequest<{ order: { id: string; amount: number; price: number } }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify({
           pair: selectedMarket.tickerId,
           side: 'buy',
           type: 'market',
           quoteAmount: numIdr,
+          clientOrderId,
         }),
       });
       pushToast(
@@ -84,16 +98,25 @@ export const HomePage: React.FC = () => {
 
   return (
     <div className="min-h-screen grid-bg">
-      {/* Market Pulse Bar — reflects real feedStatus.mode */}
+      {/* Market Pulse Bar — reflects 3-state UI feed status: live | stale | simulated (R2-5) */}
       <div className="border-b border-slate-800/70 bg-[#0A0F18]/90">
         <div className="max-w-[1440px] mx-auto px-4 py-2 flex items-center gap-6 overflow-x-auto no-scrollbar">
           <span
+            data-testid="pulse-feed-label"
             className={`text-[10px] font-bold uppercase tracking-[0.15em] shrink-0 flex items-center gap-1.5 ${
-              isLiveFeed ? 'text-[#38C6FF]' : 'text-amber-400'
+              feedState === 'live' ? 'text-[#38C6FF]' : feedState === 'stale' ? 'text-rose-300' : 'text-amber-400'
             }`}
           >
-            <span className={`w-1.5 h-1.5 rounded-full ${isLiveFeed ? 'bg-[#00A8F3]' : 'bg-amber-400'}`} />
-            {isLiveFeed ? 'REF PRICES (USD × FX)' : 'SIMULATED DATA'}
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                feedState === 'live' ? 'bg-[#00A8F3]' : feedState === 'stale' ? 'bg-rose-400' : 'bg-amber-400'
+              }`}
+            />
+            {feedState === 'live'
+              ? 'REF PRICES (USD × FX)'
+              : feedState === 'stale'
+              ? 'FEED STALE / OFFLINE'
+              : 'SIMULATED DATA'}
           </span>
           {topStrip.map((m) => (
             <Link
@@ -102,15 +125,19 @@ export const HomePage: React.FC = () => {
               className="flex items-center gap-2 shrink-0 text-xs hover:text-white transition-colors"
             >
               <span className="font-bold text-slate-300">{m.baseAsset}/IDR</span>
-              <span className="num text-white">{formatIdr(m.last)}</span>
-              <span
-                className={`num text-[11px] font-semibold ${
-                  m.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
-                }`}
-              >
-                {m.changePercent24h >= 0 ? '+' : ''}
-                {m.changePercent24h.toFixed(2)}%
+              <span className="num text-white">
+                {m.dataSource === 'unavailable' || m.last <= 0 ? '—' : formatIdr(m.last)}
               </span>
+              {m.dataSource !== 'unavailable' && m.dataSource !== 'fx_derived' && m.dataSource !== 'stale' && m.last > 0 && (
+                <span
+                  className={`num text-[11px] font-semibold ${
+                    m.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                  }`}
+                >
+                  {m.changePercent24h >= 0 ? '+' : ''}
+                  {m.changePercent24h.toFixed(2)}%
+                </span>
+              )}
             </Link>
           ))}
         </div>
@@ -165,12 +192,18 @@ export const HomePage: React.FC = () => {
             <div className="grid grid-cols-3 gap-4 pt-4 border-t border-slate-800/70 max-w-2xl">
               <div>
                 <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">
-                  {isLiveFeed ? 'Ref 24h Vol (Binance × FX)' : 'Simulated 24h Vol (IDR)'}
+                  {feedState === 'live'
+                    ? 'Ref 24h Vol (Binance × FX)'
+                    : feedState === 'stale'
+                    ? 'Ref 24h Vol (Feed Offline)'
+                    : 'Simulated 24h Vol (IDR)'}
                 </div>
                 <div className="num text-lg sm:text-xl font-bold text-white mt-0.5">
-                  {formatIdr(totalVol24hIdr, { compact: true })}
+                  {totalVol24hIdr === null ? '—' : formatIdr(totalVol24hIdr, { compact: true })}
                 </div>
-                <div className="text-[10px] text-slate-500">Not traded on this app</div>
+                <div className="text-[10px] text-slate-500">
+                  {feedState === 'stale' ? 'Reference feed offline' : 'Not traded on this app'}
+                </div>
               </div>
               <div>
                 <div className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold">Demo Pairs</div>
@@ -251,13 +284,22 @@ export const HomePage: React.FC = () => {
                     <span>Est. Virtual Receive</span>
                     {selectedMarket && (
                       <span className="num text-slate-400">
-                        1 {selectedMarket.baseAsset} ≈ {formatIdr(selectedMarket.sell)}
+                        1 {selectedMarket.baseAsset} ≈{' '}
+                        {quickBuyUnavailable || selectedMarket.sell <= 0 ? '—' : formatIdr(selectedMarket.sell)}
                       </span>
                     )}
                   </div>
                   <div className="flex items-center justify-between gap-3">
-                    <div className="num text-xl font-bold text-[#0ECB81] truncate">
-                      {formatCrypto(estCrypto, 6)}
+                    <div
+                      className={`num text-xl font-bold truncate ${
+                        quickBuyUnavailable || !selectedMarket || selectedMarket.sell <= 0
+                          ? 'text-slate-500'
+                          : 'text-[#0ECB81]'
+                      }`}
+                    >
+                      {quickBuyUnavailable || !selectedMarket || selectedMarket.sell <= 0
+                        ? '—'
+                        : formatCrypto(estCrypto, 6)}
                     </div>
                     <select
                       value={quickAsset}
@@ -273,13 +315,23 @@ export const HomePage: React.FC = () => {
                   </div>
                 </div>
 
+                {quickBuyBlockedReason && (
+                  <div className="rounded-xl bg-rose-500/10 border border-rose-400/35 px-3 py-2 text-[11px] text-rose-200">
+                    {quickBuyBlockedReason}
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  disabled={buying || numIdr < 10000}
-                  className="w-full py-3 rounded-xl bg-[#0ECB81] hover:bg-[#13DF8E] disabled:opacity-50 text-slate-950 font-display font-bold text-sm transition-all cursor-pointer"
+                  disabled={buying || quickBuyBlocked || numIdr < 10000}
+                  className="w-full py-3 rounded-xl bg-[#0ECB81] hover:bg-[#13DF8E] disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-display font-bold text-sm transition-all cursor-pointer"
                 >
                   {buying
                     ? 'Simulating Order...'
+                    : quickBuyBlocked
+                    ? quickBuyUnavailable
+                      ? 'Feed Unavailable — Orders Paused'
+                      : 'Feed Stale — Orders Paused'
                     : user
                     ? `Simulate Buy ${selectedMarket?.baseAsset ?? 'BTC'}`
                     : `Shared Demo Login & Simulate Buy ${selectedMarket?.baseAsset ?? 'BTC'}`}
@@ -351,6 +403,21 @@ export const HomePage: React.FC = () => {
                                 SIMULATED
                               </span>
                             )}
+                            {m.dataSource === 'stale' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-bold">
+                                STALE
+                              </span>
+                            )}
+                            {m.dataSource === 'unavailable' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-700/60 text-slate-300 font-bold">
+                                NO DATA
+                              </span>
+                            )}
+                            {m.dataSource === 'fx_derived' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#00A8F3]/15 text-[#38C6FF] font-bold">
+                                FX REF
+                              </span>
+                            )}
                             {m.isNew && (
                               <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#00A8F3]/18 text-[#38C6FF] font-bold">
                                 NEW
@@ -362,26 +429,36 @@ export const HomePage: React.FC = () => {
                       </div>
                     </td>
                     <td className="py-3.5 px-4 text-right num font-semibold text-white">
-                      {formatIdr(m.last)}
+                      {m.dataSource === 'unavailable' || m.last <= 0 ? '—' : formatIdr(m.last)}
                     </td>
                     <td className="py-3.5 px-4 text-right">
-                      <span
-                        className={`inline-block num text-xs font-bold px-2 py-0.5 rounded-md ${
-                          m.changePercent24h >= 0
-                            ? 'bg-[#0ECB81]/14 text-[#0ECB81]'
-                            : 'bg-[#F6465D]/14 text-[#F6465D]'
-                        }`}
-                      >
-                        {m.changePercent24h >= 0 ? '+' : ''}
-                        {m.changePercent24h.toFixed(2)}%
-                      </span>
+                      {m.dataSource === 'fx_derived' || m.dataSource === 'stale' || m.dataSource === 'unavailable' ? (
+                        <span className="inline-block num text-xs font-semibold text-slate-500">—</span>
+                      ) : (
+                        <span
+                          className={`inline-block num text-xs font-bold px-2 py-0.5 rounded-md ${
+                            m.changePercent24h >= 0
+                              ? 'bg-[#0ECB81]/14 text-[#0ECB81]'
+                              : 'bg-[#F6465D]/14 text-[#F6465D]'
+                          }`}
+                        >
+                          {m.changePercent24h >= 0 ? '+' : ''}
+                          {m.changePercent24h.toFixed(2)}%
+                        </span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right hidden md:table-cell">
-                      <div className="num text-xs text-slate-300">{formatIdr(m.high24h, { withPrefix: false })}</div>
-                      <div className="num text-[11px] text-slate-500">{formatIdr(m.low24h, { withPrefix: false })}</div>
+                      {m.dataSource === 'unavailable' || m.last <= 0 ? (
+                        <span className="num text-xs text-slate-500">—</span>
+                      ) : (
+                        <>
+                          <div className="num text-xs text-slate-300">{formatIdr(m.high24h, { withPrefix: false })}</div>
+                          <div className="num text-[11px] text-slate-500">{formatIdr(m.low24h, { withPrefix: false })}</div>
+                        </>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right num text-xs text-slate-300 hidden sm:table-cell">
-                      {formatIdr(m.volQuote, { compact: true })}
+                      {formatMarketVolume(m)}
                     </td>
                     <td className="py-3.5 px-4 hidden lg:table-cell">
                       <div className="flex justify-center">

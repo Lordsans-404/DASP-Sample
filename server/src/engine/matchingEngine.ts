@@ -7,6 +7,7 @@ import { LiveDepthData, LiveFeedStatus, LiveMarketFeed, LiveTickerData } from '.
 import {
   CandleInterval,
   CandleRecord,
+  CandleSourceKind,
   DataSourceKind,
   MarketConfig,
   OrderBookLevel,
@@ -40,6 +41,7 @@ interface MMLevel {
 interface PairState {
   config: MarketConfig;
   lastPrice: number;
+  anchorPrice: number;
   open24h: number;
   high24h: number;
   low24h: number;
@@ -49,10 +51,12 @@ interface PairState {
   mmAsks: MMLevel[];
   recentTrades: TradeRecord[];
   candles: Record<CandleInterval, CandleRecord[]>;
-  candleSources: Record<CandleInterval, 'binance' | 'simulated'>;
+  candleSources: Record<CandleInterval, CandleSourceKind>;
   sparkline: number[];
   sparklineRealLoadedAt: number | null;
   liveSyncedAt: number | null;
+  hasEverSyncedLive: boolean;
+  isSymbolStale: boolean;
   dataSource: DataSourceKind;
 }
 
@@ -65,6 +69,7 @@ export interface PlaceOrderInput {
   stopPrice?: number;
   amount?: number;
   quoteAmount?: number;
+  clientOrderId?: string;
 }
 
 export interface PlaceOrderResult {
@@ -118,12 +123,54 @@ export class MatchingEngine extends EventEmitter {
   private activePairs = new Map<string, number>();
   private feed: LiveMarketFeed | null = null;
   private tickCount = 0;
+  private lastEmittedFeedStatusKey: string | null = null;
+  private lastActiveKlineRefreshAt = new Map<string, number>();
 
   constructor(db: DatabaseSync, feed?: LiveMarketFeed) {
     super();
     this.db = db;
     this.feed = feed ?? null;
+    this.healDriftedWalletLocks();
     this.initializeMarkets();
+    if (this.feed) {
+      this.feed.setOnStatusChange(() => {
+        this.emitFeedStatusIfChanged();
+      });
+    }
+  }
+
+  private isLiveFeedEnabled(): boolean {
+    return Boolean(this.feed && this.feed.getStatus().enabled);
+  }
+
+  private isLiveMappedPair(config: MarketConfig): boolean {
+    if (config.tickerId === 'usdt_idr') return true;
+    return this.feed ? this.feed.getBinanceSymbol(config.tickerId) !== null : false;
+  }
+
+  private isPairFreshLive(state: PairState, now: number = Date.now()): boolean {
+    return (
+      !state.isSymbolStale &&
+      state.dataSource !== 'stale' &&
+      state.liveSyncedAt !== null &&
+      now - state.liveSyncedAt < 30_000
+    );
+  }
+
+  public emitFeedStatusIfChanged(force = false): void {
+    const status = this.getFeedStatus();
+    const key = JSON.stringify([
+      status.mode,
+      status.fxStatus,
+      status.usdIdrRate,
+      status.syncedSymbols,
+      status.staleSymbols,
+      status.lastError,
+    ]);
+    if (force || key !== this.lastEmittedFeedStatusKey) {
+      this.lastEmittedFeedStatusKey = key;
+      this.emit('feed_status', status);
+    }
   }
 
   public getFeed(): LiveMarketFeed | null {
@@ -135,14 +182,18 @@ export class MatchingEngine extends EventEmitter {
       return {
         enabled: false,
         mode: 'disabled',
+        fxStatus: 'disabled',
         cryptoSource: 'local-simulator',
         fxSource: 'static',
         usdIdrRate: 16050,
         fxDate: null,
         syncedSymbols: 0,
+        staleSymbols: 0,
         totalMappedSymbols: 0,
         lastTickerSyncAt: null,
         lastFxSyncAt: null,
+        fxError: null,
+        tickerError: null,
         lastError: null,
       };
     }
@@ -166,6 +217,42 @@ export class MatchingEngine extends EventEmitter {
     const nowMs = Date.now();
 
     for (const config of MARKETS) {
+      const liveEnabledForPair = this.isLiveFeedEnabled() && this.isLiveMappedPair(config);
+
+      // R2-4: Before the first real sync in live mode, live-mapped pairs must have NO seed prices, book, trades, or candles
+      if (liveEnabledForPair) {
+        const emptyCandles = Object.fromEntries(
+          ALL_INTERVALS.map((iv) => [iv, [] as CandleRecord[]])
+        ) as Record<CandleInterval, CandleRecord[]>;
+        const unavailSources = Object.fromEntries(
+          ALL_INTERVALS.map((iv) => [iv, 'unavailable' as const])
+        ) as Record<CandleInterval, CandleSourceKind>;
+
+        const state: PairState = {
+          config,
+          lastPrice: 0,
+          anchorPrice: 0,
+          open24h: 0,
+          high24h: 0,
+          low24h: 0,
+          volBase24h: 0,
+          volQuote24h: 0,
+          mmBids: [],
+          mmAsks: [],
+          recentTrades: [],
+          candles: emptyCandles,
+          candleSources: unavailSources,
+          sparkline: [],
+          sparklineRealLoadedAt: null,
+          liveSyncedAt: null,
+          hasEverSyncedLive: false,
+          isSymbolStale: false,
+          dataSource: 'unavailable',
+        };
+        this.pairs.set(config.tickerId, state);
+        continue;
+      }
+
       const rand = mulberry32(hashString(config.tickerId) + 2026);
       const candles = {} as Record<CandleInterval, CandleRecord[]>;
 
@@ -223,11 +310,12 @@ export class MatchingEngine extends EventEmitter {
 
       const candleSources = Object.fromEntries(
         ALL_INTERVALS.map((iv) => [iv, 'simulated' as const])
-      ) as Record<CandleInterval, 'binance' | 'simulated'>;
+      ) as Record<CandleInterval, CandleSourceKind>;
 
       const state: PairState = {
         config,
         lastPrice: currentPrice,
+        anchorPrice: currentPrice,
         open24h,
         high24h,
         low24h,
@@ -241,6 +329,8 @@ export class MatchingEngine extends EventEmitter {
         sparkline: this.feed?.getStatus().enabled ? [] : sparkline,
         sparklineRealLoadedAt: null,
         liveSyncedAt: null,
+        hasEverSyncedLive: false,
+        isSymbolStale: false,
         dataSource: 'simulated',
       };
       this.rebuildMMLiquidity(state, rand);
@@ -335,7 +425,13 @@ export class MatchingEngine extends EventEmitter {
 
   public start(intervalMs = 1500): void {
     if (!this.tickTimer) {
-      this.tickTimer = setInterval(() => this.runSimulationTick(), intervalMs);
+      this.tickTimer = setInterval(() => {
+        try {
+          this.runSimulationTick();
+        } catch (err) {
+          console.error('[MatchingEngine] Unhandled simulation tick error:', err);
+        }
+      }, intervalMs);
     }
     if (this.feed && !this.activeDepthTimer) {
       this.activeDepthTimer = setInterval(() => {
@@ -397,26 +493,49 @@ export class MatchingEngine extends EventEmitter {
     const now = Date.now();
     const byBase = new Map<string, LiveTickerData>();
     for (const t of tickers) byBase.set(t.baseAsset, t);
+    const fxLive = this.feed ? this.feed.hasLiveFx() : true;
 
     for (const state of this.pairs.values()) {
       const { config } = state;
 
       // Live USDT/IDR derived directly from Frankfurter ECB USD/IDR FX rate
       if (config.tickerId === 'usdt_idr') {
+        if (!fxLive) {
+          state.dataSource = state.hasEverSyncedLive ? 'stale' : 'unavailable';
+          state.liveSyncedAt = null;
+          state.volBase24h = 0;
+          state.volQuote24h = 0;
+          state.sparkline = [];
+          if (!state.hasEverSyncedLive) {
+            state.lastPrice = 0;
+            state.open24h = 0;
+            state.high24h = 0;
+            state.low24h = 0;
+            state.mmBids = [];
+            state.mmAsks = [];
+            state.recentTrades = [];
+          }
+          continue;
+        }
         const fxPrice = snapToTick(usdIdr, config);
-        if (state.liveSyncedAt === null) {
+        if (!state.hasEverSyncedLive) {
           state.open24h = fxPrice;
           state.high24h = fxPrice;
           state.low24h = fxPrice;
         }
         state.sparkline = [];
         state.lastPrice = fxPrice;
+        state.anchorPrice = fxPrice;
         if (fxPrice > state.high24h) state.high24h = fxPrice;
         if (fxPrice < state.low24h) state.low24h = fxPrice;
+        state.volBase24h = 0;
+        state.volQuote24h = 0;
         state.liveSyncedAt = now;
+        state.hasEverSyncedLive = true;
+        state.isSymbolStale = false;
         state.dataSource = 'fx_derived';
         this.rebuildMMLiquidity(state);
-        this.recordCandleTick(state, fxPrice, 0, now);
+        this.recordCandleTick(state, fxPrice, 0, now, true);
         this.processStopAndRestingOrders(state, now);
         this.processPriceAlarms(state, now);
         continue;
@@ -425,22 +544,79 @@ export class MatchingEngine extends EventEmitter {
       const live = byBase.get(config.baseAsset);
       if (!live) continue;
 
+      // P1-2: Frozen Binance symbols (stale closeTime) must be marked stale, zero volume, never execute orders
+      if (live.isStale) {
+        if (config.quoteAsset === 'IDR' && !fxLive && !state.hasEverSyncedLive) {
+          state.dataSource = 'unavailable';
+          state.liveSyncedAt = null;
+          state.isSymbolStale = true;
+          continue;
+        }
+        const mult = config.quoteAsset === 'IDR' ? usdIdr : 1;
+        const stalePrice = snapToTick(live.lastUsd * mult, config);
+        state.lastPrice = stalePrice;
+        state.open24h = stalePrice;
+        state.high24h = stalePrice;
+        state.low24h = stalePrice;
+        state.mmBids = [];
+        state.mmAsks = [];
+        state.volBase24h = 0;
+        state.volQuote24h = 0;
+        state.sparkline = [];
+        state.sparklineRealLoadedAt = null;
+        state.liveSyncedAt = null;
+        state.isSymbolStale = true;
+        state.dataSource = 'stale';
+        for (const iv of ALL_INTERVALS) {
+          state.candleSources[iv] = 'stale';
+        }
+        continue;
+      }
+
+      // P2-1 & R2-4: IDR-quoted pairs cannot be labeled live 'binance' when ECB FX has failed/expired
+      if (config.quoteAsset === 'IDR' && !fxLive) {
+        const nextSource: DataSourceKind = state.hasEverSyncedLive ? 'stale' : 'unavailable';
+        const nextCandleSource: CandleSourceKind = state.hasEverSyncedLive ? 'stale' : 'unavailable';
+        state.liveSyncedAt = null;
+        state.isSymbolStale = false;
+        state.dataSource = nextSource;
+        state.volBase24h = 0;
+        state.volQuote24h = 0;
+        state.sparkline = [];
+        if (!state.hasEverSyncedLive) {
+          state.lastPrice = 0;
+          state.open24h = 0;
+          state.high24h = 0;
+          state.low24h = 0;
+          state.mmBids = [];
+          state.mmAsks = [];
+          state.recentTrades = [];
+        }
+        for (const iv of ALL_INTERVALS) {
+          state.candleSources[iv] = nextCandleSource;
+        }
+        continue;
+      }
+
       const mult = config.quoteAsset === 'IDR' ? usdIdr : 1;
       const lastPrice = snapToTick(live.lastUsd * mult, config);
       const open24h = snapToTick(live.openUsd * mult, config);
       const high24h = snapToTick(live.highUsd * mult, config);
       const low24h = snapToTick(live.lowUsd * mult, config);
 
-      const firstSync = state.liveSyncedAt === null;
+      const firstSync = !state.hasEverSyncedLive;
       const nextVolBase = roundTo(live.volBase, config.amountDecimals);
 
       state.lastPrice = lastPrice;
+      state.anchorPrice = lastPrice;
       state.open24h = open24h;
       state.high24h = Math.max(high24h, lastPrice);
       state.low24h = Math.min(low24h, lastPrice);
       state.volBase24h = nextVolBase;
       state.volQuote24h = roundTo(live.volQuoteUsd * mult, config.quoteAsset === 'IDR' ? 0 : 2);
       state.liveSyncedAt = now;
+      state.hasEverSyncedLive = true;
+      state.isSymbolStale = false;
       state.dataSource = 'binance';
 
       // Never retain simulated sparkline points once dataSource is 'binance' — wait for real 1h klines
@@ -448,15 +624,15 @@ export class MatchingEngine extends EventEmitter {
         state.sparkline = [];
       }
 
-      if (firstSync) {
+      if (firstSync || state.mmBids.length === 0 || state.mmAsks.length === 0) {
         this.rebuildMMLiquidity(state);
       } else if (!this.activePairs.has(config.tickerId)) {
         // Non-active pairs keep book anchored tightly to live reference price
         this.rebuildMMLiquidity(state);
       }
 
-      // B9: Never derive candle volume from rolling 24h volume deltas; add 0 on ticker updates
-      this.recordCandleTick(state, lastPrice, 0, now);
+      // B9 & P2-5: Never derive candle volume from rolling 24h deltas or fabricate 0-volume bars in binance series
+      this.recordCandleTick(state, lastPrice, 0, now, true);
 
       // Process real-world price crossing user Stop-Limit / Limit orders & Price Alarms
       this.processStopAndRestingOrders(state, now);
@@ -476,7 +652,7 @@ export class MatchingEngine extends EventEmitter {
     }
 
     this.emit('summaries', this.getAllTickers());
-    this.emit('feed_status', this.getFeedStatus());
+    this.emitFeedStatusIfChanged(true);
   }
 
   public applyLiveDepth(pairParam: string, depth: LiveDepthData): void {
@@ -521,14 +697,31 @@ export class MatchingEngine extends EventEmitter {
     state.recentTrades = merged.slice(0, 80);
   }
 
-  public getCandleSources(pairParam: string): Record<CandleInterval, 'binance' | 'simulated'> {
+  public getCandleSources(pairParam: string): Record<CandleInterval, CandleSourceKind> {
     const config = resolveMarket(pairParam);
+    const state = config ? this.pairs.get(config.tickerId) : undefined;
+    const isLiveMapped = Boolean(config && this.isLiveFeedEnabled() && this.isLiveMappedPair(config));
+    const defaultSource: CandleSourceKind = isLiveMapped
+      ? state?.hasEverSyncedLive || state?.isSymbolStale
+        ? 'stale'
+        : 'unavailable'
+      : 'simulated';
     const fallback = Object.fromEntries(
-      ALL_INTERVALS.map((iv) => [iv, 'simulated' as const])
-    ) as Record<CandleInterval, 'binance' | 'simulated'>;
-    if (!config) return fallback;
-    const state = this.pairs.get(config.tickerId);
-    if (!state) return fallback;
+      ALL_INTERVALS.map((iv) => [iv, defaultSource])
+    ) as Record<CandleInterval, CandleSourceKind>;
+    if (!config || !state) return fallback;
+    if (state.dataSource === 'unavailable') {
+      return Object.fromEntries(ALL_INTERVALS.map((iv) => [iv, 'unavailable' as const])) as Record<
+        CandleInterval,
+        CandleSourceKind
+      >;
+    }
+    if (state.isSymbolStale || state.dataSource === 'stale') {
+      return Object.fromEntries(ALL_INTERVALS.map((iv) => [iv, 'stale' as const])) as Record<
+        CandleInterval,
+        CandleSourceKind
+      >;
+    }
     const isFresh = state.liveSyncedAt !== null && Date.now() - state.liveSyncedAt < 30_000;
     if (!isFresh) return fallback;
     return { ...state.candleSources };
@@ -538,22 +731,28 @@ export class MatchingEngine extends EventEmitter {
     pairParam: string,
     interval: CandleInterval,
     limit = 180
-  ): Promise<{ candles: CandleRecord[]; dataSource: 'binance' | 'simulated' }> {
+  ): Promise<{ candles: CandleRecord[]; dataSource: CandleSourceKind }> {
     const config = resolveMarket(pairParam);
     if (!config) return { candles: [], dataSource: 'simulated' };
     const safeInterval: CandleInterval = ALL_INTERVALS.includes(interval) ? interval : '15m';
-    if (this.feed) {
+    const state = this.pairs.get(config.tickerId);
+
+    if (this.feed && !state?.isSymbolStale) {
       const live = await this.feed.fetchCandles(config.tickerId, safeInterval, limit);
       if (live && live.length > 0) {
         this.applyLiveCandles(config.tickerId, safeInterval, live);
         return { candles: live.slice(-limit), dataSource: 'binance' };
       }
     }
-    const state = this.pairs.get(config.tickerId);
-    // If live fetch failed or feed is stale, never report cached/mixed series as 'binance'
+    // If live fetch failed or feed is stale/unavailable, never report cached/mixed series as 'binance'
     if (state) {
-      const isFresh = state.liveSyncedAt !== null && Date.now() - state.liveSyncedAt < 30_000;
-      if (this.feed || !isFresh) {
+      const isFresh = this.isPairFreshLive(state);
+      const isLiveMapped = this.isLiveFeedEnabled() && this.isLiveMappedPair(config);
+      if (isLiveMapped && !state.hasEverSyncedLive && !state.isSymbolStale) {
+        state.candleSources[safeInterval] = 'unavailable';
+      } else if (state.isSymbolStale || (isLiveMapped && !isFresh)) {
+        state.candleSources[safeInterval] = 'stale';
+      } else if (this.feed || !isFresh) {
         state.candleSources[safeInterval] = 'simulated';
       }
     }
@@ -592,15 +791,63 @@ export class MatchingEngine extends EventEmitter {
     return this.getRecentTrades(config.tickerId, limit);
   }
 
+  private activeKlineRefreshTtlMs(interval: CandleInterval): number {
+    if (interval === '1m') return 12_000;
+    if (interval === '5m' || interval === '15m') return 25_000;
+    return 60_000;
+  }
+
+  // R2-2: Refresh ALL six Binance intervals in use for active pairs (respecting per-interval TTLs) and emit missed bars
+  public async refreshActivePairCandles(now: number = Date.now()): Promise<void> {
+    if (!this.feed || this.activePairs.size === 0) return;
+    for (const pairId of this.activePairs.keys()) {
+      const state = this.pairs.get(pairId);
+      if (!state || state.isSymbolStale || !this.feed.getBinanceSymbol(pairId)) continue;
+
+      const newBars: Partial<Record<CandleInterval, CandleRecord[]>> = {};
+      let refreshedAny = false;
+
+      for (const iv of ALL_INTERVALS) {
+        if (state.candleSources[iv] !== 'binance') continue;
+        const key = `${pairId}:${iv}`;
+        const lastPoll = this.lastActiveKlineRefreshAt.get(key) ?? 0;
+        if (now - lastPoll < this.activeKlineRefreshTtlMs(iv)) continue;
+
+        this.lastActiveKlineRefreshAt.set(key, now);
+        const prevList = state.candles[iv];
+        const prevLastTime = prevList.length > 0 ? prevList[prevList.length - 1].time : 0;
+        const klines = await this.feed.fetchCandles(pairId, iv, 180);
+        if (klines && klines.length > 0) {
+          const delta = prevLastTime > 0 ? klines.filter((c) => c.time >= prevLastTime) : klines.slice(-1);
+          this.applyLiveCandles(pairId, iv, klines);
+          newBars[iv] = delta.length > 0 ? delta : [klines[klines.length - 1]];
+          refreshedAny = true;
+        }
+      }
+
+      if (refreshedAny) {
+        this.emit('candle', {
+          pairId,
+          candles: Object.fromEntries(
+            ALL_INTERVALS.map((iv) => [iv, state.candles[iv][state.candles[iv].length - 1]])
+          ),
+          newBars,
+          candleSources: this.getCandleSources(pairId),
+        });
+      }
+    }
+  }
+
   private async pollActivePairsLiveDepth(): Promise<void> {
     if (!this.feed || this.activePairs.size === 0) return;
     for (const pairId of this.activePairs.keys()) {
+      const state = this.pairs.get(pairId);
+      if (!state || state.isSymbolStale) continue;
+
       const [depth, trades] = await Promise.all([
         this.feed.fetchDepth(pairId, 20),
         this.feed.fetchRecentTrades(pairId, 25),
       ]);
-      const state = this.pairs.get(pairId);
-      if (!state) continue;
       if (depth) {
         this.applyLiveDepth(pairId, depth);
         this.emit('depth', { pairId, book: this.getOrderBook(pairId) });
@@ -615,6 +862,7 @@ export class MatchingEngine extends EventEmitter {
         }
       }
     }
+    await this.refreshActivePairCandles(Date.now());
   }
 
   private getOpenUserOrders(pairId: string, side?: OrderSide): OrderRecord[] {
@@ -644,6 +892,14 @@ export class MatchingEngine extends EventEmitter {
       amount: Number(r.amount),
       filled: Number(r.filled),
       remaining: Number(r.remaining),
+      lockedRemaining:
+        r.locked_remaining !== undefined && r.locked_remaining !== null
+          ? Number(r.locked_remaining)
+          : String(r.status) === 'open' || String(r.status) === 'partial'
+          ? String(r.side) === 'buy'
+            ? Number(r.remaining) * Number(r.price)
+            : Number(r.remaining)
+          : 0,
       quoteSpent: Number(r.quote_spent),
       fee: Number(r.fee),
       status: r.status as OrderRecord['status'],
@@ -668,24 +924,85 @@ export class MatchingEngine extends EventEmitter {
     return list;
   }
 
-  public getAssetPriceInIdr(asset: string): number {
+  public getAssetPriceInIdrOrNull(asset: string): number | null {
     const sym = asset.toUpperCase();
     if (sym === 'IDR') return 1;
     const direct = this.pairs.get(`${sym.toLowerCase()}_idr`);
-    if (direct) return direct.lastPrice;
-    const usdtIdr = this.pairs.get('usdt_idr')?.lastPrice ?? 16050;
+    if (direct) {
+      if (direct.dataSource === 'unavailable' || direct.lastPrice <= 0) return null;
+      return direct.lastPrice;
+    }
+    const usdtIdrState = this.pairs.get('usdt_idr');
     const viaUsdt = this.pairs.get(`${sym.toLowerCase()}_usdt`);
-    if (viaUsdt) return viaUsdt.lastPrice * usdtIdr;
-    return 0;
+    if (
+      viaUsdt &&
+      usdtIdrState &&
+      viaUsdt.dataSource !== 'unavailable' &&
+      usdtIdrState.dataSource !== 'unavailable' &&
+      viaUsdt.lastPrice > 0 &&
+      usdtIdrState.lastPrice > 0
+    ) {
+      return viaUsdt.lastPrice * usdtIdrState.lastPrice;
+    }
+    return null;
+  }
+
+  public getAssetPriceInIdr(asset: string): number {
+    return this.getAssetPriceInIdrOrNull(asset) ?? 0;
   }
 
   private buildTickerSnapshot(state: PairState): TickerSnapshot {
     const { config } = state;
+    const isLiveMapped = this.isLiveFeedEnabled() && this.isLiveMappedPair(config);
+
+    // R2-4: Before first real sync, return explicit 'unavailable' state with no seed prices
+    if (isLiveMapped && !state.hasEverSyncedLive && !state.isSymbolStale) {
+      return {
+        pairId: config.id,
+        tickerId: config.tickerId,
+        symbol: config.symbol,
+        baseAsset: config.baseAsset,
+        quoteAsset: config.quoteAsset,
+        name: config.name,
+        category: config.category,
+        accentColor: config.accentColor,
+        last: 0,
+        open24h: 0,
+        high24h: 0,
+        low24h: 0,
+        buy: 0,
+        sell: 0,
+        change24h: 0,
+        changePercent24h: 0,
+        volBase: 0,
+        volQuote: 0,
+        sparkline: [],
+        dataSource: 'unavailable',
+        featured: config.featured,
+        isNew: config.isNew,
+        serverTime: Math.floor(Date.now() / 1000),
+      };
+    }
+
     const book = this.getOrderBook(config.tickerId, 1);
     const bestBid = book?.bids[0]?.price ?? state.lastPrice;
     const bestAsk = book?.asks[0]?.price ?? state.lastPrice;
     const change24h = state.lastPrice - state.open24h;
     const changePercent24h = state.open24h > 0 ? (change24h / state.open24h) * 100 : 0;
+
+    const isFresh = this.isPairFreshLive(state);
+    let dataSource: DataSourceKind;
+    if (state.isSymbolStale) {
+      dataSource = state.dataSource === 'unavailable' ? 'unavailable' : 'stale';
+    } else if (isFresh) {
+      dataSource = state.dataSource;
+    } else if (isLiveMapped) {
+      dataSource = state.hasEverSyncedLive ? 'stale' : 'unavailable';
+    } else {
+      dataSource = 'simulated';
+    }
+
+    const hideVol = dataSource === 'stale' || dataSource === 'unavailable' || dataSource === 'fx_derived';
 
     return {
       pairId: config.id,
@@ -704,13 +1021,10 @@ export class MatchingEngine extends EventEmitter {
       sell: bestAsk,
       change24h: roundTo(change24h, config.priceDecimals),
       changePercent24h: roundTo(changePercent24h, 2),
-      volBase: roundTo(state.volBase24h, config.amountDecimals),
-      volQuote: roundTo(state.volQuote24h, config.quoteAsset === 'IDR' ? 0 : 2),
+      volBase: hideVol ? 0 : roundTo(state.volBase24h, config.amountDecimals),
+      volQuote: hideVol ? 0 : roundTo(state.volQuote24h, config.quoteAsset === 'IDR' ? 0 : 2),
       sparkline: state.sparkline,
-      dataSource:
-        state.liveSyncedAt !== null && Date.now() - state.liveSyncedAt < 30_000
-          ? state.dataSource
-          : 'simulated',
+      dataSource,
       featured: config.featured,
       isNew: config.isNew,
       serverTime: Math.floor(Date.now() / 1000),
@@ -798,9 +1112,20 @@ export class MatchingEngine extends EventEmitter {
     return arr.slice(-limit);
   }
 
-  private recordCandleTick(state: PairState, price: number, volume: number, timestampMs: number): void {
+  private recordCandleTick(
+    state: PairState,
+    price: number,
+    volume: number,
+    timestampMs: number,
+    preserveBinancePurity = false
+  ): void {
     const tsSec = Math.floor(timestampMs / 1000);
     for (const interval of ALL_INTERVALS) {
+      const isBinanceSeries = state.candleSources[interval] === 'binance';
+      // P2-5: Never mix local demo trade volume into a binance-labeled candle series
+      if (isBinanceSeries && volume > 0) {
+        continue;
+      }
       const step = INTERVAL_SECONDS[interval];
       const bucket = Math.floor(tsSec / step) * step;
       const list = state.candles[interval];
@@ -809,8 +1134,14 @@ export class MatchingEngine extends EventEmitter {
         last.close = price;
         if (price > last.high) last.high = price;
         if (price < last.low) last.low = price;
-        last.volume = roundTo(last.volume + volume, state.config.amountDecimals);
+        if (volume > 0) {
+          last.volume = roundTo(last.volume + volume, state.config.amountDecimals);
+        }
       } else if (!last || bucket > last.time) {
+        // P2-5: Never fabricate a volume-0 bar inside a binance-labeled series from 3s ticker polls
+        if (isBinanceSeries && preserveBinancePurity) {
+          continue;
+        }
         const open = last ? last.close : price;
         list.push({
           time: bucket,
@@ -825,6 +1156,161 @@ export class MatchingEngine extends EventEmitter {
         }
       }
     }
+  }
+
+  private getDriftHealTolerance(asset: string, scale: number): number {
+    const base = asset.toUpperCase() === 'IDR' ? 0.01 : 1e-6;
+    return Math.max(base, scale * 1e-9);
+  }
+
+  private computeOpenLockedSumInTx(userId: string, asset: string): number {
+    const lower = asset.toLowerCase();
+    const rows = this.db
+      .prepare(
+        `SELECT locked_remaining
+         FROM orders
+         WHERE user_id = ? AND status IN ('open', 'partial')
+           AND (
+             (side = 'buy' AND substr(pair_id, instr(pair_id, '_') + 1) = ?)
+             OR (side = 'sell' AND substr(pair_id, 1, instr(pair_id, '_') - 1) = ?)
+           )`
+      )
+      .all(userId, lower, lower) as { locked_remaining: number }[];
+
+    // Neumaier compensated summation eliminates order-dependent float drift across mixed order sizes
+    let sum = 0;
+    let c = 0;
+    for (const r of rows) {
+      const x = Number(r.locked_remaining);
+      if (!Number.isFinite(x) || x <= 0) continue;
+      const t = sum + x;
+      if (Math.abs(sum) >= Math.abs(x)) {
+        c += sum - t + x;
+      } else {
+        c += x - t + sum;
+      }
+      sum = t;
+    }
+    const total = sum + c;
+    return total > 0 ? total : 0;
+  }
+
+  private healDriftedWalletLocks(): void {
+    runInTransaction(this.db, () => {
+      const candidates = this.db
+        .prepare(
+          `SELECT user_id, asset, available, locked FROM wallets WHERE locked > 0
+           UNION
+           SELECT o.user_id,
+                  UPPER(CASE WHEN o.side = 'buy' THEN substr(o.pair_id, instr(o.pair_id, '_') + 1) ELSE substr(o.pair_id, 1, instr(o.pair_id, '_') - 1) END) AS asset,
+                  COALESCE(w.available, 0) AS available,
+                  COALESCE(w.locked, 0) AS locked
+           FROM orders o
+           LEFT JOIN wallets w
+             ON w.user_id = o.user_id
+            AND w.asset = UPPER(CASE WHEN o.side = 'buy' THEN substr(o.pair_id, instr(o.pair_id, '_') + 1) ELSE substr(o.pair_id, 1, instr(o.pair_id, '_') - 1) END)
+           WHERE o.status IN ('open', 'partial')`
+        )
+        .all() as { user_id: string; asset: string; available: number; locked: number }[];
+
+      const seen = new Set<string>();
+      for (const row of candidates) {
+        const asset = String(row.asset).toUpperCase();
+        const key = `${row.user_id}:${asset}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const currentAvailable = Number(row.available);
+        const currentLocked = Number(row.locked);
+        const expectedLocked = this.computeOpenLockedSumInTx(row.user_id, asset);
+        const drift = expectedLocked - currentLocked;
+        if (drift === 0) continue;
+
+        // Never silently forge locked funds on severely corrupted rows (e.g. locked=0, expected=5B)
+        if (currentLocked <= 0 && expectedLocked > 1e-8) continue;
+
+        const scale = Math.max(1, Math.abs(currentLocked), Math.abs(expectedLocked));
+        const healTol = this.getDriftHealTolerance(asset, scale);
+        const maxRelative = expectedLocked > 0 ? Math.max(currentLocked, expectedLocked) * 0.001 : healTol;
+        if (Math.abs(drift) > Math.min(healTol, maxRelative)) continue;
+
+        if (drift > 0 && currentAvailable < drift) continue;
+        const nextAvailable = currentAvailable - drift;
+
+        ensureWalletRow(this.db, row.user_id, asset);
+        this.db
+          .prepare(`UPDATE wallets SET available = ?, locked = ? WHERE user_id = ? AND asset = ?`)
+          .run(nextAvailable, expectedLocked, row.user_id, asset);
+      }
+    });
+  }
+
+  private lockFundsInTx(userId: string, asset: string, lockAmount: number): void {
+    ensureWalletRow(this.db, userId, asset);
+    const row = this.db
+      .prepare(`SELECT available, locked FROM wallets WHERE user_id = ? AND asset = ?`)
+      .get(userId, asset) as { available: number; locked: number };
+    const currentAvailable = Number(row.available);
+    const currentLocked = Number(row.locked);
+    const nextLocked = this.computeOpenLockedSumInTx(userId, asset);
+    const prevExpectedLocked = Math.max(0, nextLocked - lockAmount);
+    const shortfall = prevExpectedLocked - currentLocked;
+    const scale = Math.max(1, Math.abs(currentLocked), Math.abs(prevExpectedLocked));
+    const healTol = this.getDriftHealTolerance(asset, scale);
+
+    if (
+      (currentLocked <= 0 && prevExpectedLocked > 1e-8) ||
+      shortfall > healTol ||
+      (currentLocked > 0 && shortfall > currentLocked * 0.001)
+    ) {
+      throw new Error(
+        `Wallet lock accounting invariant violated for ${userId}/${asset}: locked=${currentLocked}, expectedPrev=${prevExpectedLocked}`
+      );
+    }
+
+    const deltaLocked = nextLocked - currentLocked;
+    const debitAvailable = Math.abs(shortfall) <= healTol ? Math.max(0, deltaLocked) : lockAmount;
+    const nextAvailable = Math.max(0, currentAvailable - debitAvailable);
+    this.db
+      .prepare(`UPDATE wallets SET available = ?, locked = ? WHERE user_id = ? AND asset = ?`)
+      .run(nextAvailable, nextLocked, userId, asset);
+  }
+
+  private releaseLockInTx(
+    userId: string,
+    asset: string,
+    unlockAmount: number,
+    refundToAvailable = 0
+  ): void {
+    if (unlockAmount <= 0 && refundToAvailable <= 0) return;
+    ensureWalletRow(this.db, userId, asset);
+    const row = this.db
+      .prepare(`SELECT available, locked FROM wallets WHERE user_id = ? AND asset = ?`)
+      .get(userId, asset) as { available: number; locked: number };
+    const currentAvailable = Number(row.available);
+    const currentLocked = Number(row.locked);
+    const nextLocked = this.computeOpenLockedSumInTx(userId, asset);
+    const expectedPrevLocked = nextLocked + unlockAmount;
+    const shortfall = expectedPrevLocked - currentLocked;
+    const scale = Math.max(1, Math.abs(currentLocked), Math.abs(expectedPrevLocked));
+    const healTol = this.getDriftHealTolerance(asset, scale);
+
+    if (
+      (currentLocked <= 0 && unlockAmount > 1e-8) ||
+      shortfall > healTol ||
+      (currentLocked > 0 && shortfall > currentLocked * 0.001)
+    ) {
+      throw new Error(
+        `Wallet lock accounting invariant violated for ${userId}/${asset}: locked=${currentLocked}, unlock=${unlockAmount}`
+      );
+    }
+
+    const driftAdjustment = Math.abs(shortfall) <= healTol ? shortfall : 0;
+    const actualRefund = Math.max(0, refundToAvailable - driftAdjustment);
+    const nextAvailable = currentAvailable + actualRefund;
+    this.db
+      .prepare(`UPDATE wallets SET locked = ?, available = ? WHERE user_id = ? AND asset = ?`)
+      .run(nextLocked, nextAvailable, userId, asset);
   }
 
   public placeOrder(input: PlaceOrderInput): PlaceOrderResult {
@@ -842,6 +1328,13 @@ export class MatchingEngine extends EventEmitter {
     }
 
     const now = Date.now();
+    // P1-1 & P1-2: When live feed is enabled, never execute orders on stale/frozen/unsynced live-mapped pairs
+    if (this.isLiveFeedEnabled() && this.isLiveMappedPair(config) && !this.isPairFreshLive(state, now)) {
+      throw new Error(
+        `Reference price for ${config.baseAsset}/${config.quoteAsset} is stale or unavailable; order execution is paused until live feed recovers`
+      );
+    }
+
     const orderId = `ord_${crypto.randomBytes(8).toString('hex')}`;
     const emittedTrades: TradeRecord[] = [];
     const pendingUserEvents: { userId: string; kind: string; order: OrderRecord; message: string }[] = [];
@@ -909,7 +1402,7 @@ export class MatchingEngine extends EventEmitter {
         stopTriggered = 0;
       }
 
-      // Lock user funds
+      // Validate user funds before inserting order row
       if (input.side === 'buy') {
         const bal = getBalance(config.quoteAsset);
         if (bal.available + 1e-8 < totalQuote) {
@@ -917,19 +1410,15 @@ export class MatchingEngine extends EventEmitter {
             `Insufficient ${config.quoteAsset} balance. Need ${roundTo(totalQuote, config.priceDecimals).toLocaleString('id-ID')} ${config.quoteAsset}`
           );
         }
-        this.db
-          .prepare(`UPDATE wallets SET available = available - ?, locked = locked + ? WHERE user_id = ? AND asset = ?`)
-          .run(totalQuote, totalQuote, input.userId, config.quoteAsset);
       } else {
         const bal = getBalance(config.baseAsset);
         if (bal.available + 1e-10 < amount) {
           throw new Error(`Insufficient ${config.baseAsset} balance. Need ${amount} ${config.baseAsset}`);
         }
-        this.db
-          .prepare(`UPDATE wallets SET available = available - ?, locked = locked + ? WHERE user_id = ? AND asset = ?`)
-          .run(amount, amount, input.userId, config.baseAsset);
       }
 
+      const initialLocked = input.side === 'buy' ? totalQuote : amount;
+      const lockAsset = input.side === 'buy' ? config.quoteAsset : config.baseAsset;
       const order: OrderRecord = {
         id: orderId,
         userId: input.userId,
@@ -942,6 +1431,7 @@ export class MatchingEngine extends EventEmitter {
         amount,
         filled: 0,
         remaining: amount,
+        lockedRemaining: initialLocked,
         quoteSpent: 0,
         fee: 0,
         status: 'open',
@@ -949,29 +1439,8 @@ export class MatchingEngine extends EventEmitter {
         updatedAt: now,
       };
 
-      this.db
-        .prepare(
-          `INSERT INTO orders (id, user_id, pair_id, side, type, price, stop_price, stop_triggered, amount, filled, remaining, quote_spent, fee, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          order.id,
-          order.userId,
-          order.pairId,
-          order.side,
-          order.type,
-          order.price,
-          order.stopPrice,
-          order.stopTriggered,
-          order.amount,
-          order.filled,
-          order.remaining,
-          order.quoteSpent,
-          order.fee,
-          order.status,
-          order.createdAt,
-          order.updatedAt
-        );
+      this.insertOrderRow(order);
+      this.lockFundsInTx(input.userId, lockAsset, initialLocked);
 
       // If regular limit order, immediately try to match against opposite book
       if (order.stopTriggered === 1) {
@@ -984,7 +1453,7 @@ export class MatchingEngine extends EventEmitter {
     for (const ev of pendingUserEvents) {
       this.emit('user_event', ev);
     }
-    this.broadcastAfterOrder(config, state, emittedTrades, orderResult);
+    this.broadcastAfterOrder(config, state, emittedTrades, orderResult, input.clientOrderId);
     return { order: orderResult, trades: emittedTrades };
   }
 
@@ -1120,6 +1589,7 @@ export class MatchingEngine extends EventEmitter {
         amount: roundTo(filledBase, Math.max(config.amountDecimals, 6)),
         filled: roundTo(filledBase, Math.max(config.amountDecimals, 6)),
         remaining: 0,
+        lockedRemaining: 0,
         quoteSpent: roundTo(totalQuote, config.priceDecimals),
         fee: roundTo(feeBase * avgPrice, config.priceDecimals),
         status: 'filled',
@@ -1211,6 +1681,7 @@ export class MatchingEngine extends EventEmitter {
         amount: filledBase,
         filled: filledBase,
         remaining: 0,
+        lockedRemaining: 0,
         quoteSpent: roundTo(totalQuote, config.priceDecimals),
         fee: roundTo(feeQuote, config.priceDecimals),
         status: 'filled',
@@ -1266,46 +1737,77 @@ export class MatchingEngine extends EventEmitter {
         pendingUserEvents
       );
 
-      // Settle taker (this limit order)
+      // Update fill progression first so we know if order closes with dust remainder (P1-5)
+      order.filled = roundTo(order.filled + fillAmt, Math.max(config.amountDecimals, 8));
+      const nextRemaining = Math.max(0, roundTo(order.amount - order.filled, Math.max(config.amountDecimals, 8)));
+      order.quoteSpent = roundTo(order.quoteSpent + fillQuote, config.priceDecimals);
+      const isClosing = nextRemaining <= config.stepSize * 0.05;
+      order.status = isClosing ? 'filled' : 'partial';
+      order.remaining = isClosing ? 0 : nextRemaining;
+      order.updatedAt = now;
+
+      // Settle taker (this limit order): persist updated order row FIRST so wallets.locked reconciles from orders.locked_remaining
       if (isBuy) {
-        const lockedForThisFill = fillAmt * order.price;
-        const priceImprovementRefund = Math.max(0, lockedForThisFill - fillQuote);
+        const unlockAmt = isClosing ? order.lockedRemaining : Math.min(order.lockedRemaining, fillAmt * order.price);
+        order.lockedRemaining = isClosing ? 0 : Math.max(0, order.lockedRemaining - unlockAmt);
+        const refund = Math.max(0, unlockAmt - fillQuote);
         const feeBase = fillAmt * feeRate;
         const netBase = fillAmt - feeBase;
+        order.fee += feeBase * execPrice;
 
         this.db
           .prepare(
-            `UPDATE wallets SET locked = MAX(0, locked - ?), available = available + ? WHERE user_id = ? AND asset = ?`
+            `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, stop_triggered = ?, updated_at = ? WHERE id = ?`
           )
-          .run(lockedForThisFill, priceImprovementRefund, order.userId, config.quoteAsset);
+          .run(
+            order.filled,
+            order.remaining,
+            order.lockedRemaining,
+            order.quoteSpent,
+            order.fee,
+            order.status,
+            order.stopTriggered,
+            order.updatedAt,
+            order.id
+          );
+        this.releaseLockInTx(order.userId, config.quoteAsset, unlockAmt, refund);
         creditWallet(this.db, order.userId, config.baseAsset, netBase);
-        order.fee += feeBase * execPrice;
       } else {
+        const unlockAmt = isClosing ? order.lockedRemaining : Math.min(order.lockedRemaining, fillAmt);
+        order.lockedRemaining = isClosing ? 0 : Math.max(0, order.lockedRemaining - unlockAmt);
+        const dustRefund = isClosing ? Math.max(0, unlockAmt - fillAmt) : 0;
         const feeQuote = fillQuote * feeRate;
         const netQuote = fillQuote - feeQuote;
+        order.fee += feeQuote;
 
         this.db
-          .prepare(`UPDATE wallets SET locked = MAX(0, locked - ?) WHERE user_id = ? AND asset = ?`)
-          .run(fillAmt, order.userId, config.baseAsset);
+          .prepare(
+            `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, stop_triggered = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(
+            order.filled,
+            order.remaining,
+            order.lockedRemaining,
+            order.quoteSpent,
+            order.fee,
+            order.status,
+            order.stopTriggered,
+            order.updatedAt,
+            order.id
+          );
+        this.releaseLockInTx(order.userId, config.baseAsset, unlockAmt, dustRefund);
         creditWallet(this.db, order.userId, config.quoteAsset, netQuote);
-        order.fee += feeQuote;
       }
-
-      order.filled = roundTo(order.filled + fillAmt, Math.max(config.amountDecimals, 8));
-      order.remaining = Math.max(0, roundTo(order.amount - order.filled, Math.max(config.amountDecimals, 8)));
-      order.quoteSpent = roundTo(order.quoteSpent + fillQuote, config.priceDecimals);
-      order.status = order.remaining <= config.stepSize * 0.05 ? 'filled' : 'partial';
-      if (order.status === 'filled') order.remaining = 0;
-      order.updatedAt = now;
     }
 
     this.db
       .prepare(
-        `UPDATE orders SET filled = ?, remaining = ?, quote_spent = ?, fee = ?, status = ?, stop_triggered = ?, updated_at = ? WHERE id = ?`
+        `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, stop_triggered = ?, updated_at = ? WHERE id = ?`
       )
       .run(
         order.filled,
         order.remaining,
+        order.lockedRemaining,
         order.quoteSpent,
         order.fee,
         order.status,
@@ -1335,49 +1837,79 @@ export class MatchingEngine extends EventEmitter {
     let buyerUserId: string | null = takerSide === 'buy' ? takerUserId : null;
     let sellerUserId: string | null = takerSide === 'sell' ? takerUserId : null;
 
+    const takerFeeQuote = roundTo(fillQuote * TAKER_FEE_RATE, config.priceDecimals);
+    const makerFeeQuoteRounded = roundTo(fillQuote * MAKER_FEE_RATE, config.priceDecimals);
+    let buyerFee = takerSide === 'buy' ? takerFeeQuote : 0;
+    let sellerFee = takerSide === 'sell' ? takerFeeQuote : 0;
+
     if (slice.userOrder) {
       const maker = slice.userOrder;
       maker.filled = roundTo(maker.filled + fillAmt, Math.max(config.amountDecimals, 8));
-      maker.remaining = Math.max(0, roundTo(maker.amount - maker.filled, Math.max(config.amountDecimals, 8)));
+      const nextRemaining = Math.max(0, roundTo(maker.amount - maker.filled, Math.max(config.amountDecimals, 8)));
       maker.quoteSpent = roundTo(maker.quoteSpent + fillQuote, config.priceDecimals);
-      maker.status = maker.remaining <= config.stepSize * 0.05 ? 'filled' : 'partial';
-      if (maker.status === 'filled') maker.remaining = 0;
+      const isClosing = nextRemaining <= config.stepSize * 0.05;
+      maker.status = isClosing ? 'filled' : 'partial';
+      maker.remaining = isClosing ? 0 : nextRemaining;
 
       if (maker.side === 'buy') {
         buyerOrderId = maker.id;
         buyerUserId = maker.userId;
-        const lockedUsed = fillAmt * maker.price;
-        const refund = Math.max(0, lockedUsed - fillQuote);
+        buyerFee = makerFeeQuoteRounded;
+        const unlockAmt = isClosing ? maker.lockedRemaining : Math.min(maker.lockedRemaining, fillAmt * maker.price);
+        maker.lockedRemaining = isClosing ? 0 : Math.max(0, maker.lockedRemaining - unlockAmt);
+        const refund = Math.max(0, unlockAmt - fillQuote);
         const makerFeeBase = fillAmt * MAKER_FEE_RATE;
         maker.fee += makerFeeBase * execPrice;
+
         this.db
           .prepare(
-            `UPDATE wallets SET locked = MAX(0, locked - ?), available = available + ? WHERE user_id = ? AND asset = ?`
+            `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, updated_at = ? WHERE id = ?`
           )
-          .run(lockedUsed, refund, maker.userId, config.quoteAsset);
+          .run(
+            maker.filled,
+            maker.remaining,
+            maker.lockedRemaining,
+            maker.quoteSpent,
+            maker.fee,
+            maker.status,
+            now,
+            maker.id
+          );
+        this.releaseLockInTx(maker.userId, config.quoteAsset, unlockAmt, refund);
         creditWallet(this.db, maker.userId, config.baseAsset, fillAmt - makerFeeBase);
       } else {
         sellerOrderId = maker.id;
         sellerUserId = maker.userId;
+        sellerFee = makerFeeQuoteRounded;
+        const unlockAmt = isClosing ? maker.lockedRemaining : Math.min(maker.lockedRemaining, fillAmt);
+        maker.lockedRemaining = isClosing ? 0 : Math.max(0, maker.lockedRemaining - unlockAmt);
+        const dustRefund = isClosing ? Math.max(0, unlockAmt - fillAmt) : 0;
         const makerFeeQuote = fillQuote * MAKER_FEE_RATE;
         maker.fee += makerFeeQuote;
+
         this.db
-          .prepare(`UPDATE wallets SET locked = MAX(0, locked - ?) WHERE user_id = ? AND asset = ?`)
-          .run(fillAmt, maker.userId, config.baseAsset);
+          .prepare(
+            `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(
+            maker.filled,
+            maker.remaining,
+            maker.lockedRemaining,
+            maker.quoteSpent,
+            maker.fee,
+            maker.status,
+            now,
+            maker.id
+          );
+        this.releaseLockInTx(maker.userId, config.baseAsset, unlockAmt, dustRefund);
         creditWallet(this.db, maker.userId, config.quoteAsset, fillQuote - makerFeeQuote);
       }
 
-      this.db
-        .prepare(
-          `UPDATE orders SET filled = ?, remaining = ?, quote_spent = ?, fee = ?, status = ?, updated_at = ? WHERE id = ?`
-        )
-        .run(maker.filled, maker.remaining, maker.quoteSpent, maker.fee, maker.status, now, maker.id);
-
       pendingUserEvents.push({
         userId: maker.userId,
-        kind: 'order_filled',
+        kind: maker.status === 'filled' ? 'order_filled' : 'order_partial',
         order: { ...maker },
-        message: `${maker.side.toUpperCase()} ${fillAmt} ${config.baseAsset} filled @ ${execPrice.toLocaleString('id-ID')} ${config.quoteAsset}`,
+        message: `${maker.side.toUpperCase()} ${fillAmt} ${config.baseAsset} ${maker.status} @ ${execPrice.toLocaleString('id-ID')} ${config.quoteAsset}`,
       });
     } else if (slice.mmLevel) {
       slice.mmLevel.amount = Math.max(0, roundTo(slice.mmLevel.amount - fillAmt, config.amountDecimals));
@@ -1394,14 +1926,16 @@ export class MatchingEngine extends EventEmitter {
       sellerOrderId,
       buyerUserId,
       sellerUserId,
-      fee: roundTo(fillQuote * TAKER_FEE_RATE, config.priceDecimals),
+      fee: takerFeeQuote,
+      buyerFee,
+      sellerFee,
       createdAt: now,
     };
 
     this.db
       .prepare(
-        `INSERT INTO trades (id, pair_id, price, amount, quote_volume, side, buyer_order_id, seller_order_id, buyer_user_id, seller_user_id, fee, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO trades (id, pair_id, price, amount, quote_volume, side, buyer_order_id, seller_order_id, buyer_user_id, seller_user_id, fee, buyer_fee, seller_fee, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         trade.id,
@@ -1415,6 +1949,8 @@ export class MatchingEngine extends EventEmitter {
         trade.buyerUserId,
         trade.sellerUserId,
         trade.fee,
+        buyerFee,
+        sellerFee,
         trade.createdAt
       );
 
@@ -1424,8 +1960,8 @@ export class MatchingEngine extends EventEmitter {
   private insertOrderRow(order: OrderRecord): void {
     this.db
       .prepare(
-        `INSERT INTO orders (id, user_id, pair_id, side, type, price, stop_price, stop_triggered, amount, filled, remaining, quote_spent, fee, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO orders (id, user_id, pair_id, side, type, price, stop_price, stop_triggered, amount, filled, remaining, locked_remaining, quote_spent, fee, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         order.id,
@@ -1439,6 +1975,7 @@ export class MatchingEngine extends EventEmitter {
         order.amount,
         order.filled,
         order.remaining,
+        order.lockedRemaining,
         order.quoteSpent,
         order.fee,
         order.status,
@@ -1461,28 +1998,20 @@ export class MatchingEngine extends EventEmitter {
       }
 
       const config = MARKET_BY_TICKER.get(order.pairId)!;
-      if (order.side === 'buy') {
-        const refundQuote = order.remaining * order.price;
-        this.db
-          .prepare(
-            `UPDATE wallets SET locked = MAX(0, locked - ?), available = available + ? WHERE user_id = ? AND asset = ?`
-          )
-          .run(refundQuote, refundQuote, userId, config.quoteAsset);
-      } else {
-        const refundBase = order.remaining;
-        this.db
-          .prepare(
-            `UPDATE wallets SET locked = MAX(0, locked - ?), available = available + ? WHERE user_id = ? AND asset = ?`
-          )
-          .run(refundBase, refundBase, userId, config.baseAsset);
-      }
-
+      const refundAmount = order.lockedRemaining;
       const now = Date.now();
       order.status = 'cancelled';
+      order.lockedRemaining = 0;
       order.updatedAt = now;
       this.db
-        .prepare(`UPDATE orders SET status = 'cancelled', updated_at = ? WHERE id = ?`)
+        .prepare(`UPDATE orders SET status = 'cancelled', locked_remaining = 0, updated_at = ? WHERE id = ?`)
         .run(now, order.id);
+
+      if (order.side === 'buy') {
+        this.releaseLockInTx(userId, config.quoteAsset, refundAmount, refundAmount);
+      } else {
+        this.releaseLockInTx(userId, config.baseAsset, refundAmount, refundAmount);
+      }
 
       return order;
     });
@@ -1494,22 +2023,18 @@ export class MatchingEngine extends EventEmitter {
     return cancelled;
   }
 
-  private broadcastAfterOrder(
-    config: MarketConfig,
-    state: PairState,
-    trades: TradeRecord[],
-    order: OrderRecord
-  ): void {
+  // P2-2, P2-5, P2-9: Unified post-commit trade/market broadcast path
+  private finalizeExecutedTrades(config: MarketConfig, state: PairState, trades: TradeRecord[]): void {
     if (trades.length > 0) {
-      const latest = trades[trades.length - 1];
-      state.lastPrice = latest.price;
-      if (latest.price > state.high24h) state.high24h = latest.price;
-      if (latest.price < state.low24h) state.low24h = latest.price;
+      const isExternalRef = state.dataSource === 'binance' || state.dataSource === 'fx_derived';
       for (const t of trades) {
-        state.volBase24h += t.amount;
-        state.volQuote24h += t.quoteVolume;
         state.recentTrades.unshift(t);
-        this.recordCandleTick(state, t.price, t.amount, t.createdAt);
+        if (!isExternalRef) {
+          state.volBase24h += t.amount;
+          state.volQuote24h += t.quoteVolume;
+          // P2-5: recordCandleTick skips 'binance' series when volume > 0
+          this.recordCandleTick(state, t.price, t.amount, t.createdAt, true);
+        }
       }
       if (state.recentTrades.length > 80) state.recentTrades.length = 80;
       state.mmBids = state.mmBids.filter((l) => l.amount > 0);
@@ -1520,20 +2045,33 @@ export class MatchingEngine extends EventEmitter {
 
       this.emit('trades', { pairId: config.tickerId, trades });
       this.emit('ticker', this.buildTickerSnapshot(state));
-      this.emit('candle', {
-        pairId: config.tickerId,
-        candles: Object.fromEntries(
-          ALL_INTERVALS.map((iv) => [iv, state.candles[iv][state.candles[iv].length - 1]])
-        ),
-        candleSources: this.getCandleSources(config.tickerId),
-      });
+      if (!isExternalRef) {
+        this.emit('candle', {
+          pairId: config.tickerId,
+          candles: Object.fromEntries(
+            ALL_INTERVALS.map((iv) => [iv, state.candles[iv][state.candles[iv].length - 1]])
+          ),
+          candleSources: this.getCandleSources(config.tickerId),
+        });
+      }
     }
 
     this.emit('depth', { pairId: config.tickerId, book: this.getOrderBook(config.tickerId) });
+  }
+
+  private broadcastAfterOrder(
+    config: MarketConfig,
+    state: PairState,
+    trades: TradeRecord[],
+    order: OrderRecord,
+    clientOrderId?: string
+  ): void {
+    this.finalizeExecutedTrades(config, state, trades);
     this.emit('user_event', {
       userId: order.userId,
-      kind: order.status === 'filled' ? 'order_filled' : 'order_placed',
+      kind: order.status === 'filled' ? 'order_filled' : order.status === 'partial' ? 'order_partial' : 'order_placed',
       order,
+      ...(clientOrderId ? { clientOrderId } : {}),
       message: `${order.side.toUpperCase()} ${order.type} order ${order.status} (${config.baseAsset}/${config.quoteAsset})`,
     });
   }
@@ -1542,13 +2080,43 @@ export class MatchingEngine extends EventEmitter {
     this.tickCount++;
     const now = Date.now();
     const updatedTickers: TickerSnapshot[] = [];
+    const liveEnabled = this.isLiveFeedEnabled();
 
     for (const state of this.pairs.values()) {
       const { config } = state;
       // Never overwrite freshly live-synced pairs with random walk simulation
-      if (state.liveSyncedAt !== null && now - state.liveSyncedAt < 30_000) {
+      if (this.isPairFreshLive(state, now)) {
         continue;
       }
+
+      // P1-1 & R2-4: When live feed is enabled, live-mapped pairs hold last real price as stale (if ever synced) or stay unavailable (never synced), and NEVER execute orders/stops/alarms on fake ticks
+      if (liveEnabled && this.isLiveMappedPair(config)) {
+        const targetSource: DataSourceKind = state.hasEverSyncedLive || state.isSymbolStale ? 'stale' : 'unavailable';
+        const targetCandleSource: CandleSourceKind = targetSource;
+        const transitioned = state.dataSource !== targetSource;
+        if (transitioned) {
+          state.dataSource = targetSource;
+          state.sparklineRealLoadedAt = null;
+          for (const iv of ALL_INTERVALS) {
+            state.candleSources[iv] = targetCandleSource;
+          }
+          const snap = this.buildTickerSnapshot(state);
+          updatedTickers.push(snap);
+          if (this.activePairs.has(config.tickerId)) {
+            this.emit('pair_tick', {
+              pairId: config.tickerId,
+              ticker: snap,
+              book: this.getOrderBook(config.tickerId),
+              candles: Object.fromEntries(
+                ALL_INTERVALS.map((iv) => [iv, state.candles[iv][state.candles[iv].length - 1]])
+              ),
+              candleSources: { ...state.candleSources },
+            });
+          }
+        }
+        continue;
+      }
+
       // Featured pairs update every tick; long-tail pairs update ~45% of ticks
       if (!config.featured && Math.random() > 0.45) continue;
 
@@ -1559,8 +2127,9 @@ export class MatchingEngine extends EventEmitter {
         state.candleSources[iv] = 'simulated';
       }
 
-      // Mean-reverting random walk around initialPrice so prices stay realistic
-      const reversion = ((config.initialPrice - state.lastPrice) / config.initialPrice) * 0.015;
+      // Mean-reverting random walk anchored to last real/anchor price (not hardcoded initialPrice)
+      const anchor = state.anchorPrice > 0 ? state.anchorPrice : config.initialPrice;
+      const reversion = ((anchor - state.lastPrice) / anchor) * 0.015;
       const shock = (Math.random() - 0.498) * config.volatility * 1.15;
       const nextPrice = snapToTick(Math.max(config.tickSize, state.lastPrice * (1 + reversion + shock)), config);
 
@@ -1584,6 +2153,8 @@ export class MatchingEngine extends EventEmitter {
         buyerUserId: null,
         sellerUserId: null,
         fee: 0,
+        buyerFee: 0,
+        sellerFee: 0,
         createdAt: now,
       };
 
@@ -1621,11 +2192,14 @@ export class MatchingEngine extends EventEmitter {
     if (updatedTickers.length > 0) {
       this.emit('summaries', this.getAllTickers());
     }
+    // P1-3: Always check for feed status mode transitions (e.g. live -> fallback after 30s outage)
+    this.emitFeedStatusIfChanged();
   }
 
   private processStopAndRestingOrders(state: PairState, now: number): void {
     const pairId = state.config.tickerId;
     const last = state.lastPrice;
+    if (!Number.isFinite(last) || last <= 0) return;
 
     // 1. Activate Stop-Limit orders whose trigger has been hit
     const stopRows = this.db
@@ -1641,24 +2215,30 @@ export class MatchingEngine extends EventEmitter {
         (ord.side === 'buy' && last >= ord.stopPrice) || (ord.side === 'sell' && last <= ord.stopPrice);
       if (!shouldTrigger) continue;
 
-      const emitted: TradeRecord[] = [];
-      const pendingEvents: { userId: string; kind: string; order: OrderRecord; message: string }[] = [];
-      runInTransaction(this.db, () => {
-        ord.stopTriggered = 1;
-        ord.updatedAt = now;
-        this.db.prepare(`UPDATE orders SET stop_triggered = 1, updated_at = ? WHERE id = ?`).run(now, ord.id);
-        this.matchRestingOrderInTx(ord, state.config, state, emitted, pendingEvents, now);
-      });
+      try {
+        const emitted: TradeRecord[] = [];
+        const pendingEvents: { userId: string; kind: string; order: OrderRecord; message: string }[] = [];
+        runInTransaction(this.db, () => {
+          ord.stopTriggered = 1;
+          ord.updatedAt = now;
+          this.db.prepare(`UPDATE orders SET stop_triggered = 1, updated_at = ? WHERE id = ?`).run(now, ord.id);
+          this.matchRestingOrderInTx(ord, state.config, state, emitted, pendingEvents, now);
+        });
 
-      for (const ev of pendingEvents) {
-        this.emit('user_event', ev);
+        // P2-2: Shared post-commit broadcast path for stop-triggered fills
+        this.finalizeExecutedTrades(state.config, state, emitted);
+        for (const ev of pendingEvents) {
+          this.emit('user_event', ev);
+        }
+        this.emit('user_event', {
+          userId: ord.userId,
+          kind: 'stop_triggered',
+          order: ord,
+          message: `Stop-Limit triggered for ${state.config.baseAsset}/${state.config.quoteAsset} @ ${last.toLocaleString('id-ID')}`,
+        });
+      } catch (err) {
+        console.error(`[MatchingEngine] Isolated error processing stop order ${ord.id} (${pairId}):`, err);
       }
-      this.emit('user_event', {
-        userId: ord.userId,
-        kind: 'stop_triggered',
-        order: ord,
-        message: `Stop-Limit triggered for ${state.config.baseAsset}/${state.config.quoteAsset} @ ${last.toLocaleString('id-ID')}`,
-      });
     }
 
     // 2. B7: Fill resting user limit orders ONLY up to available liquidity at crossing prices (leaving remainder partial)
@@ -1668,88 +2248,161 @@ export class MatchingEngine extends EventEmitter {
       const marketable = (isBuy && last <= ord.price) || (!isBuy && last >= ord.price);
       if (!marketable) continue;
 
-      const crossingLevels = (isBuy ? state.mmAsks : state.mmBids).filter((lvl) =>
-        lvl.amount > 0 && (isBuy ? lvl.price <= ord.price : lvl.price >= ord.price)
+      const crossingLevels = (isBuy ? state.mmAsks : state.mmBids).filter(
+        (lvl) => lvl.amount > 0 && (isBuy ? lvl.price <= ord.price : lvl.price >= ord.price)
       );
       if (crossingLevels.length === 0) continue;
 
-      let totalFilledThisTick = 0;
-      runInTransaction(this.db, () => {
-        for (const lvl of crossingLevels) {
-          if (ord.remaining <= state.config.stepSize * 0.05) break;
-          const fillAmt = Math.min(ord.remaining, lvl.amount);
-          if (fillAmt <= 0) continue;
+      try {
+        let totalFilledThisTick = 0;
+        const restingTrades: TradeRecord[] = [];
+        const levelConsumptions: { lvl: MMLevel; used: number }[] = [];
 
-          // Resting maker limit orders MUST execute at ord.price (while capping volume by crossing depth)
-          const execPrice = ord.price;
-          const fillQuote = fillAmt * execPrice;
-          const feeRate = MAKER_FEE_RATE;
+        runInTransaction(this.db, () => {
+          for (const lvl of crossingLevels) {
+            if (ord.remaining <= state.config.stepSize * 0.05) break;
+            const fillAmt = Math.min(ord.remaining, lvl.amount);
+            if (fillAmt <= 0) continue;
 
-          if (isBuy) {
-            const feeBase = fillAmt * feeRate;
+            // Resting maker limit orders MUST execute at ord.price (while capping volume by crossing depth)
+            const execPrice = ord.price;
+            const fillQuote = fillAmt * execPrice;
+            const feeRate = MAKER_FEE_RATE;
+            const feeQuoteRounded = roundTo(fillQuote * feeRate, state.config.priceDecimals);
+
+            ord.filled = roundTo(ord.filled + fillAmt, Math.max(state.config.amountDecimals, 8));
+            const nextRemaining = Math.max(0, roundTo(ord.amount - ord.filled, Math.max(state.config.amountDecimals, 8)));
+            ord.quoteSpent = roundTo(ord.quoteSpent + fillQuote, state.config.priceDecimals);
+            const isClosing = nextRemaining <= state.config.stepSize * 0.05;
+            ord.status = isClosing ? 'filled' : 'partial';
+            ord.remaining = isClosing ? 0 : nextRemaining;
+            ord.updatedAt = now;
+            totalFilledThisTick += fillAmt;
+            levelConsumptions.push({ lvl, used: fillAmt });
+
+            if (isBuy) {
+              const unlockAmt = isClosing ? ord.lockedRemaining : Math.min(ord.lockedRemaining, fillQuote);
+              ord.lockedRemaining = isClosing ? 0 : Math.max(0, ord.lockedRemaining - unlockAmt);
+              const dustRefund = isClosing ? Math.max(0, unlockAmt - fillQuote) : 0;
+              const feeBase = fillAmt * feeRate;
+              ord.fee += feeBase * execPrice;
+              this.db
+                .prepare(
+                  `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, updated_at = ? WHERE id = ?`
+                )
+                .run(
+                  ord.filled,
+                  ord.remaining,
+                  ord.lockedRemaining,
+                  ord.quoteSpent,
+                  ord.fee,
+                  ord.status,
+                  now,
+                  ord.id
+                );
+              this.releaseLockInTx(ord.userId, state.config.quoteAsset, unlockAmt, dustRefund);
+              creditWallet(this.db, ord.userId, state.config.baseAsset, fillAmt - feeBase);
+            } else {
+              const unlockAmt = isClosing ? ord.lockedRemaining : Math.min(ord.lockedRemaining, fillAmt);
+              ord.lockedRemaining = isClosing ? 0 : Math.max(0, ord.lockedRemaining - unlockAmt);
+              const dustRefund = isClosing ? Math.max(0, unlockAmt - fillAmt) : 0;
+              const feeQuote = fillQuote * feeRate;
+              ord.fee += feeQuote;
+              this.db
+                .prepare(
+                  `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, updated_at = ? WHERE id = ?`
+                )
+                .run(
+                  ord.filled,
+                  ord.remaining,
+                  ord.lockedRemaining,
+                  ord.quoteSpent,
+                  ord.fee,
+                  ord.status,
+                  now,
+                  ord.id
+                );
+              this.releaseLockInTx(ord.userId, state.config.baseAsset, unlockAmt, dustRefund);
+              creditWallet(this.db, ord.userId, state.config.quoteAsset, fillQuote - feeQuote);
+            }
+
+            const trade: TradeRecord = {
+              id: `trd_fill_${crypto.randomBytes(6).toString('hex')}`,
+              pairId,
+              price: execPrice,
+              amount: roundTo(fillAmt, Math.max(state.config.amountDecimals, 6)),
+              quoteVolume: roundTo(fillQuote, state.config.priceDecimals),
+              side: isBuy ? 'sell' : 'buy',
+              buyerOrderId: isBuy ? ord.id : null,
+              sellerOrderId: !isBuy ? ord.id : null,
+              buyerUserId: isBuy ? ord.userId : null,
+              sellerUserId: !isBuy ? ord.userId : null,
+              fee: feeQuoteRounded,
+              buyerFee: isBuy ? feeQuoteRounded : 0,
+              sellerFee: !isBuy ? feeQuoteRounded : 0,
+              createdAt: now,
+            };
+
             this.db
-              .prepare(`UPDATE wallets SET locked = MAX(0, locked - ?) WHERE user_id = ? AND asset = ?`)
-              .run(fillQuote, ord.userId, state.config.quoteAsset);
-            creditWallet(this.db, ord.userId, state.config.baseAsset, fillAmt - feeBase);
-            ord.fee += feeBase * execPrice;
-          } else {
-            const feeQuote = fillQuote * feeRate;
-            this.db
-              .prepare(`UPDATE wallets SET locked = MAX(0, locked - ?) WHERE user_id = ? AND asset = ?`)
-              .run(fillAmt, ord.userId, state.config.baseAsset);
-            creditWallet(this.db, ord.userId, state.config.quoteAsset, fillQuote - feeQuote);
-            ord.fee += feeQuote;
+              .prepare(
+                `INSERT INTO trades (id, pair_id, price, amount, quote_volume, side, buyer_order_id, seller_order_id, buyer_user_id, seller_user_id, fee, buyer_fee, seller_fee, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              )
+              .run(
+                trade.id,
+                trade.pairId,
+                trade.price,
+                trade.amount,
+                trade.quoteVolume,
+                trade.side,
+                trade.buyerOrderId,
+                trade.sellerOrderId,
+                trade.buyerUserId,
+                trade.sellerUserId,
+                trade.fee,
+                trade.buyerFee ?? 0,
+                trade.sellerFee ?? 0,
+                trade.createdAt
+              );
+
+            restingTrades.push(trade);
           }
 
-          lvl.amount = Math.max(0, roundTo(lvl.amount - fillAmt, state.config.amountDecimals));
-          ord.filled = roundTo(ord.filled + fillAmt, Math.max(state.config.amountDecimals, 8));
-          ord.remaining = Math.max(0, roundTo(ord.amount - ord.filled, Math.max(state.config.amountDecimals, 8)));
-          ord.quoteSpent = roundTo(ord.quoteSpent + fillQuote, state.config.priceDecimals);
-          ord.status = ord.remaining <= state.config.stepSize * 0.05 ? 'filled' : 'partial';
-          if (ord.status === 'filled') ord.remaining = 0;
-          ord.updatedAt = now;
-          totalFilledThisTick += fillAmt;
+          if (totalFilledThisTick > 0) {
+            this.db
+              .prepare(
+                `UPDATE orders SET filled = ?, remaining = ?, locked_remaining = ?, quote_spent = ?, fee = ?, status = ?, updated_at = ? WHERE id = ?`
+              )
+              .run(
+                ord.filled,
+                ord.remaining,
+                ord.lockedRemaining,
+                ord.quoteSpent,
+                ord.fee,
+                ord.status,
+                now,
+                ord.id
+              );
+          }
+        });
 
-          const tradeId = `trd_fill_${crypto.randomBytes(6).toString('hex')}`;
-          this.db
-            .prepare(
-              `INSERT INTO trades (id, pair_id, price, amount, quote_volume, side, buyer_order_id, seller_order_id, buyer_user_id, seller_user_id, fee, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .run(
-              tradeId,
-              pairId,
-              execPrice,
-              fillAmt,
-              fillQuote,
-              isBuy ? 'sell' : 'buy',
-              isBuy ? ord.id : null,
-              !isBuy ? ord.id : null,
-              isBuy ? ord.userId : null,
-              !isBuy ? ord.userId : null,
-              roundTo(fillQuote * feeRate, state.config.priceDecimals),
-              now
-            );
+        // Apply MM depth consumption only AFTER SQLite transaction commits
+        for (const c of levelConsumptions) {
+          c.lvl.amount = Math.max(0, roundTo(c.lvl.amount - c.used, state.config.amountDecimals));
         }
 
         if (totalFilledThisTick > 0) {
-          this.db
-            .prepare(
-              `UPDATE orders SET filled = ?, remaining = ?, quote_spent = ?, fee = ?, status = ?, updated_at = ? WHERE id = ?`
-            )
-            .run(ord.filled, ord.remaining, ord.quoteSpent, ord.fee, ord.status, now, ord.id);
+          // P2-2: Shared post-commit broadcast path for resting limit fills
+          this.finalizeExecutedTrades(state.config, state, restingTrades);
+          this.emit('user_event', {
+            userId: ord.userId,
+            kind: ord.status === 'filled' ? 'order_filled' : 'order_partial',
+            order: ord,
+            message: `Limit ${ord.side.toUpperCase()} ${roundTo(totalFilledThisTick, Math.max(state.config.amountDecimals, 6))} ${state.config.baseAsset} ${ord.status} @ ${ord.price.toLocaleString('id-ID')} ${state.config.quoteAsset}`,
+          });
         }
-      });
-
-      if (totalFilledThisTick > 0) {
-        state.mmBids = state.mmBids.filter((l) => l.amount > 0);
-        state.mmAsks = state.mmAsks.filter((l) => l.amount > 0);
-        this.emit('user_event', {
-          userId: ord.userId,
-          kind: 'order_filled',
-          order: ord,
-          message: `Limit ${ord.side.toUpperCase()} ${roundTo(totalFilledThisTick, Math.max(state.config.amountDecimals, 6))} ${state.config.baseAsset} ${ord.status} @ ${ord.price.toLocaleString('id-ID')} ${state.config.quoteAsset}`,
-        });
+      } catch (err) {
+        console.error(`[MatchingEngine] Isolated error processing resting order ${ord.id} (${pairId}):`, err);
       }
     }
   }
@@ -1757,6 +2410,9 @@ export class MatchingEngine extends EventEmitter {
   private processPriceAlarms(state: PairState, now: number): void {
     const pairId = state.config.tickerId;
     const last = state.lastPrice;
+    if (!Number.isFinite(last) || last <= 0 || state.dataSource === 'unavailable' || state.dataSource === 'stale') {
+      return;
+    }
     const rows = this.db
       .prepare(`SELECT * FROM price_alarms WHERE pair_id = ? AND triggered = 0`)
       .all(pairId) as Record<string, unknown>[];

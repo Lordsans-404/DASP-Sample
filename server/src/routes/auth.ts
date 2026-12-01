@@ -1,15 +1,19 @@
 import crypto from 'node:crypto';
 import { Router, Response } from 'express';
 import { DatabaseSync } from 'node:sqlite';
-import { hashPassword, runInTransaction, seedStarterBalances, verifyPassword } from '../db.js';
+import { hashPassword, purgeExpiredSessions, runInTransaction, seedStarterBalances, verifyPassword } from '../db.js';
 import { AuthedRequest } from '../middleware/auth.js';
 import { UserPublic } from '../types.js';
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
-// C3: Simple sliding-window rate limiter for login/register
+// C3 & P3-5: Sliding-window rate limiter for login/register/demo
 const AUTH_RATE_WINDOW_MS = 60_000;
 const AUTH_RATE_MAX_ATTEMPTS = 20;
+
+function asBodyObject(body: unknown): Record<string, unknown> {
+  return body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+}
 
 function createRateLimiter() {
   const hits = new Map<string, number[]>();
@@ -29,6 +33,8 @@ function createRateLimiter() {
 function createSession(db: DatabaseSync, userId: string, res: Response): string {
   const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
+  // P3-5: Opportunistically purge expired sessions
+  purgeExpiredSessions(db, now);
   db.prepare(`INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)`).run(
     token,
     userId,
@@ -71,15 +77,20 @@ export function createAuthRouter(
       return;
     }
 
-    const { email, username, password, fullName } = req.body as {
-      email?: string;
-      username?: string;
-      password?: string;
-      fullName?: string;
-    };
+    const body = asBodyObject(req.body);
+    const { email, username, password, fullName } = body;
 
-    const cleanEmail = (email ?? '').trim().toLowerCase();
-    const cleanUsername = (username ?? '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    if (typeof email !== 'string' || typeof username !== 'string' || typeof password !== 'string') {
+      res.status(400).json({ error: 'email, username, and password must be strings' });
+      return;
+    }
+    if (fullName !== undefined && typeof fullName !== 'string') {
+      res.status(400).json({ error: 'fullName must be a string' });
+      return;
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanUsername = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
     if (!cleanEmail || !cleanEmail.includes('@')) {
       res.status(400).json({ error: 'Valid email is required' });
       return;
@@ -88,7 +99,7 @@ export function createAuthRouter(
       res.status(400).json({ error: 'Username must be at least 3 alphanumeric characters' });
       return;
     }
-    if (!password || password.length < 8) {
+    if (password.length < 8) {
       res.status(400).json({ error: 'Password must be at least 8 characters' });
       return;
     }
@@ -146,8 +157,13 @@ export function createAuthRouter(
       return;
     }
 
-    const { email, password } = req.body as { email?: string; password?: string };
-    const identifier = (email ?? '').trim().toLowerCase();
+    const body = asBodyObject(req.body);
+    const { email, password } = body;
+    if (typeof email !== 'string' || typeof password !== 'string') {
+      res.status(400).json({ error: 'Email/username and password must be strings' });
+      return;
+    }
+    const identifier = email.trim().toLowerCase();
     if (!identifier || !password) {
       res.status(400).json({ error: 'Email/username and password are required' });
       return;
@@ -167,8 +183,13 @@ export function createAuthRouter(
     res.json({ token, user });
   });
 
-  // Public shared demo account login
-  router.post('/auth/demo', (_req, res) => {
+  // Public shared demo account login (P3-5: rate-limited)
+  router.post('/auth/demo', (req, res) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!allowAuthRequest(`demo:${ip}`)) {
+      res.status(429).json({ error: 'Too many demo login attempts. Please try again in a minute.' });
+      return;
+    }
     const row = db.prepare(`SELECT * FROM users WHERE email = ?`).get('demo@indoraxx.com') as
       | Record<string, unknown>
       | undefined;

@@ -1,4 +1,4 @@
-import { CandleInterval, CandleRecord } from '../types';
+import type { CandleInterval, CandleRecord, CandleSourceKind } from '../types.ts';
 
 export const INTERVAL_SECONDS: Record<CandleInterval, number> = {
   '1m': 60,
@@ -12,7 +12,7 @@ export const INTERVAL_SECONDS: Record<CandleInterval, number> = {
 export interface TaggedCandleSet {
   pairId: string;
   interval: CandleInterval;
-  dataSource: 'binance' | 'simulated';
+  dataSource: CandleSourceKind;
   candles: CandleRecord[];
 }
 

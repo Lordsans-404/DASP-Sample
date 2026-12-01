@@ -10,8 +10,17 @@ import { apiRequest } from '../lib/api';
 import { TaggedCandleSet, TaggedLiveCandle } from '../lib/candleSeries';
 import { formatCrypto, formatDateTime, formatIdr, formatQuotePrice, formatTimeHms } from '../lib/format';
 import {
+  formatMarketBaseVolume,
+  formatMarketVolume,
+  formatOrderHistoryPrices,
+  formatUnavailableAwareChangePct,
+  isOrderSubmissionBlocked,
+  isPairUnavailable,
+} from '../lib/uiLogic';
+import {
   CandleInterval,
   CandleRecord,
+  CandleSourceKind,
   OrderBookSnapshot,
   OrderRecord,
   PriceAlarm,
@@ -41,10 +50,12 @@ export const TradePage: React.FC = () => {
     markets,
     marketMap,
     feedStatus,
+    wsReconnectSeq,
     favorites,
     toggleFavorite,
     wallet,
     subscribePair,
+    subscribeUserEvent,
     pushToast,
     refreshWallet,
   } = useExchange();
@@ -54,9 +65,11 @@ export const TradePage: React.FC = () => {
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [interval, setInterval] = useState<CandleInterval>('15m');
   const [candleSet, setCandleSet] = useState<TaggedCandleSet | null>(null);
-  const [candleSource, setCandleSource] = useState<'binance' | 'simulated'>('simulated');
+  const [candleSource, setCandleSource] = useState<CandleSourceKind>('simulated');
   const [liveCandle, setLiveCandle] = useState<TaggedLiveCandle | null>(null);
   const [selectedPrice, setSelectedPrice] = useState<number | null>(null);
+  const [candleRefreshSeq, setCandleRefreshSeq] = useState(0);
+  const prevFeedModeRef = useRef<string | null>(feedStatus?.mode ?? null);
 
   const [showPairMenu, setShowPairMenu] = useState(false);
   const [pairSearch, setPairSearch] = useState('');
@@ -109,14 +122,34 @@ export const TradePage: React.FC = () => {
     };
   }, [activePair, navigate]);
 
-  // Fetch candles with explicit (pairId, interval) tagging, clearing old series immediately and ignoring late responses
+  // P2-5: Trigger candle refetch when feed recovers to live or pair transitions back to binance
+  useEffect(() => {
+    const mode = feedStatus?.mode ?? null;
+    if (prevFeedModeRef.current && prevFeedModeRef.current !== 'live' && mode === 'live') {
+      setCandleRefreshSeq((n) => n + 1);
+    }
+    prevFeedModeRef.current = mode;
+  }, [feedStatus?.mode]);
+
+  useEffect(() => {
+    if (ticker?.dataSource === 'binance' && candleSource !== 'binance') {
+      setCandleRefreshSeq((n) => n + 1);
+    }
+  }, [ticker?.dataSource, candleSource]);
+
+  // Fetch candles with explicit (pairId, interval) tagging, clearing old series on pair/interval switch and refetching on recovery/reconnect
+  const lastFetchedTagRef = useRef<string>('');
   useEffect(() => {
     const reqId = ++candleReqIdRef.current;
     const controller = new AbortController();
-    setCandleSet(null);
-    setLiveCandle(null);
+    const tag = `${activePair}:${interval}`;
+    if (lastFetchedTagRef.current !== tag) {
+      lastFetchedTagRef.current = tag;
+      setCandleSet(null);
+      setLiveCandle(null);
+    }
 
-    apiRequest<{ pairId: string; interval: CandleInterval; candles: CandleRecord[]; dataSource?: 'binance' | 'simulated' }>(
+    apiRequest<{ pairId: string; interval: CandleInterval; candles: CandleRecord[]; dataSource?: CandleSourceKind }>(
       `/api/${activePair}/candles?interval=${interval}&limit=180`,
       { signal: controller.signal }
     )
@@ -138,7 +171,7 @@ export const TradePage: React.FC = () => {
     return () => {
       controller.abort();
     };
-  }, [activePair, interval]);
+  }, [activePair, interval, wsReconnectSeq, candleRefreshSeq]);
 
   // Fetch user's orders, trade history & alarms
   const refreshUserTradingData = useCallback(async () => {
@@ -167,7 +200,22 @@ export const TradePage: React.FC = () => {
 
   useEffect(() => {
     refreshUserTradingData();
-  }, [refreshUserTradingData, activePair]);
+  }, [refreshUserTradingData, activePair, wsReconnectSeq]);
+
+  // P1-4: React immediately to server-side order fills, partial fills, stop triggers, and alarm triggers
+  useEffect(() => {
+    return subscribeUserEvent((ev) => {
+      if (
+        ev.kind === 'order_filled' ||
+        ev.kind === 'order_partial' ||
+        ev.kind === 'stop_triggered' ||
+        ev.kind === 'alarm_triggered' ||
+        ev.kind === 'order_cancelled'
+      ) {
+        refreshUserTradingData();
+      }
+    });
+  }, [subscribeUserEvent, refreshUserTradingData]);
 
   // B3: Subscribe ONLY on activePair (NOT interval) and deduplicate incoming trades by ID
   useEffect(() => {
@@ -184,7 +232,28 @@ export const TradePage: React.FC = () => {
       if (ev.candleSources && ev.candleSources[curInterval]) {
         setCandleSource(ev.candleSources[curInterval]);
       }
-      if (ev.candles && ev.candles[curInterval]) {
+      if (ev.newBars && ev.newBars[curInterval] && ev.newBars[curInterval]!.length > 0) {
+        const bars = ev.newBars[curInterval]!;
+        if (bars.length > 1) {
+          setCandleSet((prev) => {
+            if (!prev || prev.pairId !== ev.pairId || prev.interval !== curInterval) return prev;
+            const byTime = new Map<number, CandleRecord>();
+            for (const c of prev.candles) byTime.set(c.time, c);
+            for (const c of bars) byTime.set(c.time, c);
+            const merged = [...byTime.values()].sort((a, b) => a.time - b.time).slice(-300);
+            return {
+              ...prev,
+              dataSource: ev.candleSources?.[curInterval] ?? prev.dataSource,
+              candles: merged,
+            };
+          });
+        }
+        setLiveCandle({
+          pairId: ev.pairId,
+          interval: curInterval,
+          candle: bars[bars.length - 1],
+        });
+      } else if (ev.candles && ev.candles[curInterval]) {
         setLiveCandle({
           pairId: ev.pairId,
           interval: curInterval,
@@ -316,17 +385,34 @@ export const TradePage: React.FC = () => {
                             SIM
                           </span>
                         )}
+                        {m.dataSource === 'stale' && (
+                          <span className="text-[8px] px-1 py-0.5 rounded bg-rose-500/20 text-rose-300 font-bold">
+                            STALE
+                          </span>
+                        )}
+                        {m.dataSource === 'unavailable' && (
+                          <span className="text-[8px] px-1 py-0.5 rounded bg-slate-700/60 text-slate-300 font-bold">
+                            NO DATA
+                          </span>
+                        )}
                       </div>
                       <div className="text-right">
-                        <div className="num text-slate-200">{formatQuotePrice(m.last, m.quoteAsset)}</div>
-                        <div
-                          className={`num text-[10px] font-semibold ${
-                            m.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
-                          }`}
-                        >
-                          {m.changePercent24h >= 0 ? '+' : ''}
-                          {m.changePercent24h.toFixed(2)}%
+                        <div className="num text-slate-200">
+                          {isPairUnavailable(m) ? '—' : formatQuotePrice(m.last, m.quoteAsset)}
                         </div>
+                        {(() => {
+                          const pctLabel = formatUnavailableAwareChangePct(m);
+                          const isDash = pctLabel === '—';
+                          return (
+                            <div
+                              className={`num text-[10px] font-semibold ${
+                                isDash ? 'text-slate-500' : m.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                              }`}
+                            >
+                              {pctLabel}
+                            </div>
+                          );
+                        })()}
                       </div>
                     </button>
                   ))}
@@ -348,73 +434,100 @@ export const TradePage: React.FC = () => {
             <div>
               <div
                 className={`num text-lg sm:text-xl font-bold leading-tight ${
-                  ticker.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                  pairSource === 'unavailable' || ticker.last <= 0
+                    ? 'text-slate-400'
+                    : ticker.changePercent24h >= 0
+                    ? 'text-[#0ECB81]'
+                    : 'text-[#F6465D]'
                 }`}
               >
-                {formatQuotePrice(ticker.last, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}
+                {pairSource === 'unavailable' || ticker.last <= 0
+                  ? '—'
+                  : formatQuotePrice(ticker.last, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}
               </div>
               <div className="num text-[11px] text-slate-400">
-                {ticker.changePercent24h >= 0 ? '+' : ''}
-                {ticker.changePercent24h.toFixed(2)}% (24h)
+                {pairSource === 'unavailable' || pairSource === 'stale' || pairSource === 'fx_derived'
+                  ? '—'
+                  : `${ticker.changePercent24h >= 0 ? '+' : ''}${ticker.changePercent24h.toFixed(2)}% (24h)`}
               </div>
             </div>
 
             <div className="hidden sm:block">
               <div className="text-[10px] text-slate-500 uppercase">24h High</div>
               <div className="num text-xs text-slate-200 font-medium">
-                {formatQuotePrice(ticker.high24h, ticker.quoteAsset)}
+                {pairSource === 'unavailable' || ticker.last <= 0
+                  ? '—'
+                  : formatQuotePrice(ticker.high24h, ticker.quoteAsset)}
               </div>
             </div>
             <div className="hidden sm:block">
               <div className="text-[10px] text-slate-500 uppercase">24h Low</div>
               <div className="num text-xs text-slate-200 font-medium">
-                {formatQuotePrice(ticker.low24h, ticker.quoteAsset)}
+                {pairSource === 'unavailable' || ticker.last <= 0
+                  ? '—'
+                  : formatQuotePrice(ticker.low24h, ticker.quoteAsset)}
               </div>
             </div>
             <div className="hidden md:block">
               <div className="text-[10px] text-slate-500 uppercase">Ref 24h Vol ({ticker.baseAsset})</div>
-              <div className="num text-xs text-slate-200 font-medium">{formatCrypto(ticker.volBase, 2)}</div>
+              <div className="num text-xs text-slate-200 font-medium">{formatMarketBaseVolume(ticker)}</div>
             </div>
             <div className="hidden lg:block">
               <div className="text-[10px] text-slate-500 uppercase">Ref 24h Vol ({ticker.quoteAsset})</div>
-              <div className="num text-xs text-slate-200 font-medium">
-                {ticker.quoteAsset === 'IDR'
-                  ? formatIdr(ticker.volQuote, { compact: true })
-                  : `$${ticker.volQuote.toLocaleString('en-US', { maximumFractionDigits: 0 })}`}
-              </div>
+              <div className="num text-xs text-slate-200 font-medium">{formatMarketVolume(ticker)}</div>
             </div>
           </div>
         </div>
 
-        {/* Right Utilities: Honest Per-Pair Data Source Badge + Alarm + Lite Mode Switch (A2 + B4) */}
+        {/* Right Utilities: Honest Per-Pair Data Source Badge + Alarm + Lite Mode Switch (A2 + B4 + P1-2) */}
         <div className="flex flex-wrap items-center gap-2">
           <span
+            data-testid="pair-source-badge"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-semibold ${
-              pairSource === 'binance'
+              pairSource === 'binance' || pairSource === 'fx_derived'
                 ? 'bg-[#00A8F3]/10 border-[#00A8F3]/30 text-[#38C6FF]'
-                : pairSource === 'fx_derived'
-                ? 'bg-[#00A8F3]/10 border-[#00A8F3]/30 text-[#38C6FF]'
+                : pairSource === 'unavailable'
+                ? 'bg-slate-700/40 border-slate-600/60 text-slate-300'
+                : pairSource === 'stale'
+                ? 'bg-rose-500/15 border-rose-400/40 text-rose-300'
                 : 'bg-amber-500/12 border-amber-400/35 text-amber-300'
             }`}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
-                pairSource === 'simulated' ? 'bg-amber-400' : 'bg-[#00A8F3]'
+                pairSource === 'unavailable'
+                  ? 'bg-slate-400'
+                  : pairSource === 'stale'
+                  ? 'bg-rose-400'
+                  : pairSource === 'simulated'
+                  ? 'bg-amber-400'
+                  : 'bg-[#00A8F3]'
               }`}
             />
             {pairSource === 'binance'
               ? `Reference: Binance price × FX (not an Indonesian market)`
               : pairSource === 'fx_derived'
               ? `Reference: ECB FX (simulated order book)`
+              : pairSource === 'unavailable'
+              ? 'FEED UNAVAILABLE — Waiting for first live sync'
+              : pairSource === 'stale'
+              ? 'STALE FEED — Trading paused until live price resumes'
               : 'SIMULATED DATA'}
           </span>
           {user && (
             <button
+              disabled={isOrderSubmissionBlocked(ticker)}
+              title={
+                isOrderSubmissionBlocked(ticker)
+                  ? 'Price alarms are disabled while reference prices are unavailable or stale'
+                  : 'Set price alarm'
+              }
               onClick={() => {
+                if (isOrderSubmissionBlocked(ticker)) return;
                 setAlarmPrice(String(ticker.last));
                 setShowAlarmModal(true);
               }}
-              className="px-2.5 py-1.5 rounded-lg bg-[#121926] hover:bg-slate-800 border border-slate-700/70 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg bg-[#121926] hover:bg-slate-800 border border-slate-700/70 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Bell className="w-3.5 h-3.5 text-amber-400" /> Alarm
             </button>
@@ -595,6 +708,7 @@ export const TradePage: React.FC = () => {
                   <th className="py-2.5 px-3">Pair</th>
                   <th className="py-2.5 px-3">Type</th>
                   <th className="py-2.5 px-3">Side</th>
+                  <th className="py-2.5 px-3 text-right">Limit Price</th>
                   <th className="py-2.5 px-3 text-right">Avg Price</th>
                   <th className="py-2.5 px-3 text-right">Amount</th>
                   <th className="py-2.5 px-3 text-right">Total</th>
@@ -602,33 +716,38 @@ export const TradePage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/40">
-                {orderHistory.map((o) => (
-                  <tr key={o.id} className="hover:bg-white/[0.02]">
-                    <td className="py-2.5 px-4 num text-slate-400">{formatDateTime(o.createdAt)}</td>
-                    <td className="py-2.5 px-3 font-bold text-white uppercase">{o.pairId.replace('_', '/')}</td>
-                    <td className="py-2.5 px-3 uppercase text-slate-300">{o.type.replace('_', '-')}</td>
-                    <td className={`py-2.5 px-3 font-bold uppercase ${o.side === 'buy' ? 'text-[#0ECB81]' : 'text-[#F6465D]'}`}>
-                      {o.side}
-                    </td>
-                    <td className="py-2.5 px-3 text-right num text-white">{o.price.toLocaleString('id-ID')}</td>
-                    <td className="py-2.5 px-3 text-right num text-slate-200">{formatCrypto(o.amount, 6)}</td>
-                    <td className="py-2.5 px-3 text-right num text-slate-300">{o.quoteSpent.toLocaleString('id-ID')}</td>
-                    <td className="py-2.5 px-4 text-right">
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                          o.status === 'filled'
-                            ? 'bg-[#0ECB81]/15 text-[#0ECB81]'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {o.status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                {orderHistory.map((o) => {
+                  const quoteAsset: 'IDR' | 'USDT' = o.pairId.endsWith('_usdt') ? 'USDT' : 'IDR';
+                  const { limitPriceLabel, avgPriceLabel } = formatOrderHistoryPrices(o, quoteAsset);
+                  return (
+                    <tr key={o.id} className="hover:bg-white/[0.02]">
+                      <td className="py-2.5 px-4 num text-slate-400">{formatDateTime(o.createdAt)}</td>
+                      <td className="py-2.5 px-3 font-bold text-white uppercase">{o.pairId.replace('_', '/')}</td>
+                      <td className="py-2.5 px-3 uppercase text-slate-300">{o.type.replace('_', '-')}</td>
+                      <td className={`py-2.5 px-3 font-bold uppercase ${o.side === 'buy' ? 'text-[#0ECB81]' : 'text-[#F6465D]'}`}>
+                        {o.side}
+                      </td>
+                      <td className="py-2.5 px-3 text-right num text-slate-400">{limitPriceLabel}</td>
+                      <td className="py-2.5 px-3 text-right num text-white">{avgPriceLabel}</td>
+                      <td className="py-2.5 px-3 text-right num text-slate-200">{formatCrypto(o.amount, 6)}</td>
+                      <td className="py-2.5 px-3 text-right num text-slate-300">{o.quoteSpent.toLocaleString('id-ID')}</td>
+                      <td className="py-2.5 px-4 text-right">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            o.status === 'filled'
+                              ? 'bg-[#0ECB81]/15 text-[#0ECB81]'
+                              : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {o.status}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
                 {orderHistory.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-500">
+                    <td colSpan={9} className="py-10 text-center text-slate-500">
                       No completed simulated orders yet.
                     </td>
                   </tr>
@@ -701,7 +820,11 @@ export const TradePage: React.FC = () => {
                         {a.asset === 'IDR' ? '—' : formatCrypto(a.staked, 6)}
                       </td>
                       <td className="py-2.5 px-4 text-right num font-semibold text-white">
-                        {formatIdr(a.valueIdr)}
+                        {a.priceUnavailable || a.valueIdr === null ? (
+                          <span className="text-slate-500 font-normal">Unavailable</span>
+                        ) : (
+                          formatIdr(a.valueIdr)
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -774,7 +897,9 @@ export const TradePage: React.FC = () => {
             <div className="text-xs text-slate-400">
               Current {ticker.baseAsset}/{ticker.quoteAsset}:{' '}
               <span className="num font-bold text-white">
-                {formatQuotePrice(ticker.last, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}
+                {isPairUnavailable(ticker)
+                  ? '—'
+                  : formatQuotePrice(ticker.last, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}
               </span>
             </div>
             <div>

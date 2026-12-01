@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { OrderBookSnapshot, TickerSnapshot } from '../types';
 import { formatCrypto, formatQuotePrice } from '../lib/format';
+import { formatOrderBookHeader, isPairUnavailable } from '../lib/uiLogic';
 
 interface OrderBookProps {
   ticker: TickerSnapshot;
@@ -11,6 +12,8 @@ interface OrderBookProps {
 export const OrderBook: React.FC<OrderBookProps> = ({ ticker, book, onSelectPrice }) => {
   const [mode, setMode] = useState<'both' | 'bids' | 'asks'>('both');
 
+  const unavailable = isPairUnavailable(ticker);
+  const { midPriceLabel, spreadLabel } = formatOrderBookHeader(ticker, book);
   const asksRaw = book?.asks ?? [];
   const bidsRaw = book?.bids ?? [];
   const rowCount = mode === 'both' ? 11 : 22;
@@ -83,17 +86,17 @@ export const OrderBook: React.FC<OrderBookProps> = ({ ticker, book, onSelectPric
         <div className="flex items-center gap-2">
           <span
             className={`num text-sm font-bold ${
-              ticker.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+              unavailable
+                ? 'text-slate-400'
+                : ticker.changePercent24h >= 0
+                ? 'text-[#0ECB81]'
+                : 'text-[#F6465D]'
             }`}
           >
-            {formatQuotePrice(ticker.last, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}
+            {midPriceLabel}
           </span>
         </div>
-        {book && (
-          <span className="num text-[10px] text-slate-400">
-            Spread {book.spreadPercent.toFixed(2)}%
-          </span>
-        )}
+        <span className="num text-[10px] text-slate-400">{spreadLabel}</span>
       </div>
 
       {/* Bids (Buy side) */}

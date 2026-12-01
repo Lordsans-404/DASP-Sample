@@ -4,6 +4,7 @@ import { ArrowUpDown, Search, Star } from 'lucide-react';
 import { CoinBadge, Sparkline } from '../components/CoinBadge';
 import { useExchange } from '../context/ExchangeContext';
 import { formatIdr, formatQuotePrice } from '../lib/format';
+import { formatMarketVolume, formatUnavailableAwareChangePct, isPairUnavailable } from '../lib/uiLogic';
 
 type SortKey = 'volQuote' | 'last' | 'changePercent24h' | 'baseAsset';
 
@@ -51,17 +52,29 @@ export const MarketsPage: React.FC = () => {
       });
   }, [markets, quoteFilter, category, search, sortKey, sortAsc, favorites]);
 
-  const topGainer = useMemo(
-    () => [...markets].filter((m) => m.quoteAsset === 'IDR').sort((a, b) => b.changePercent24h - a.changePercent24h)[0],
+  const pricedIdrMarkets = useMemo(
+    () =>
+      markets.filter(
+        (m) =>
+          m.quoteAsset === 'IDR' &&
+          !isPairUnavailable(m) &&
+          m.dataSource !== 'stale' &&
+          m.dataSource !== 'fx_derived'
+      ),
     [markets]
+  );
+
+  const topGainer = useMemo(
+    () => [...pricedIdrMarkets].sort((a, b) => b.changePercent24h - a.changePercent24h)[0],
+    [pricedIdrMarkets]
   );
   const topVolume = useMemo(
-    () => [...markets].filter((m) => m.quoteAsset === 'IDR').sort((a, b) => b.volQuote - a.volQuote)[0],
-    [markets]
+    () => [...pricedIdrMarkets].sort((a, b) => b.volQuote - a.volQuote)[0],
+    [pricedIdrMarkets]
   );
   const topLoser = useMemo(
-    () => [...markets].filter((m) => m.quoteAsset === 'IDR').sort((a, b) => a.changePercent24h - b.changePercent24h)[0],
-    [markets]
+    () => [...pricedIdrMarkets].sort((a, b) => a.changePercent24h - b.changePercent24h)[0],
+    [pricedIdrMarkets]
   );
 
   return (
@@ -110,20 +123,29 @@ export const MarketsPage: React.FC = () => {
                   <div className="text-[10px] uppercase tracking-wider text-slate-500 font-bold">{label}</div>
                   <div className="font-display font-bold text-white text-sm">
                     {item.baseAsset}/{item.quoteAsset}{' '}
-                    <span className="num text-xs text-slate-300 font-normal">{formatIdr(item.last)}</span>
+                    <span className="num text-xs text-slate-300 font-normal">
+                      {isPairUnavailable(item) ? '—' : formatIdr(item.last)}
+                    </span>
                   </div>
                 </div>
               </div>
-              <span
-                className={`num text-xs font-bold px-2 py-1 rounded-md ${
-                  item.changePercent24h >= 0
-                    ? 'bg-[#0ECB81]/14 text-[#0ECB81]'
-                    : 'bg-[#F6465D]/14 text-[#F6465D]'
-                }`}
-              >
-                {item.changePercent24h >= 0 ? '+' : ''}
-                {item.changePercent24h.toFixed(2)}%
-              </span>
+              {(() => {
+                const pctLabel = formatUnavailableAwareChangePct(item);
+                const isDash = pctLabel === '—';
+                return (
+                  <span
+                    className={`num text-xs font-bold px-2 py-1 rounded-md ${
+                      isDash
+                        ? 'bg-slate-800/70 text-slate-400'
+                        : item.changePercent24h >= 0
+                        ? 'bg-[#0ECB81]/14 text-[#0ECB81]'
+                        : 'bg-[#F6465D]/14 text-[#F6465D]'
+                    }`}
+                  >
+                    {pctLabel}
+                  </span>
+                );
+              })()}
             </Link>
           ) : null
         )}
@@ -242,6 +264,16 @@ export const MarketsPage: React.FC = () => {
                                 SIMULATED
                               </span>
                             )}
+                            {m.dataSource === 'stale' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 font-bold">
+                                STALE
+                              </span>
+                            )}
+                            {m.dataSource === 'unavailable' && (
+                              <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-700/60 text-slate-300 font-bold">
+                                NO DATA
+                              </span>
+                            )}
                             {m.dataSource === 'fx_derived' && (
                               <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#00A8F3]/15 text-[#38C6FF] font-bold">
                                 FX REF
@@ -253,28 +285,38 @@ export const MarketsPage: React.FC = () => {
                       </div>
                     </td>
                     <td className="py-3 px-4 text-right num font-semibold text-sm text-white">
-                      {formatQuotePrice(m.last, m.quoteAsset, m.quoteAsset === 'IDR')}
+                      {m.dataSource === 'unavailable' || m.last <= 0
+                        ? '—'
+                        : formatQuotePrice(m.last, m.quoteAsset, m.quoteAsset === 'IDR')}
                     </td>
                     <td className="py-3 px-4 text-right">
-                      <span
-                        className={`inline-block num font-bold px-2 py-0.5 rounded-md ${
-                          m.changePercent24h >= 0
-                            ? 'bg-[#0ECB81]/14 text-[#0ECB81]'
-                            : 'bg-[#F6465D]/14 text-[#F6465D]'
-                        }`}
-                      >
-                        {m.changePercent24h >= 0 ? '+' : ''}
-                        {m.changePercent24h.toFixed(2)}%
-                      </span>
+                      {m.dataSource === 'fx_derived' || m.dataSource === 'stale' || m.dataSource === 'unavailable' ? (
+                        <span className="inline-block num text-slate-500 font-semibold">—</span>
+                      ) : (
+                        <span
+                          className={`inline-block num font-bold px-2 py-0.5 rounded-md ${
+                            m.changePercent24h >= 0
+                              ? 'bg-[#0ECB81]/14 text-[#0ECB81]'
+                              : 'bg-[#F6465D]/14 text-[#F6465D]'
+                          }`}
+                        >
+                          {m.changePercent24h >= 0 ? '+' : ''}
+                          {m.changePercent24h.toFixed(2)}%
+                        </span>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right hidden md:table-cell">
-                      <div className="num text-slate-300">{formatQuotePrice(m.high24h, m.quoteAsset)}</div>
-                      <div className="num text-[11px] text-slate-500">{formatQuotePrice(m.low24h, m.quoteAsset)}</div>
+                      {m.dataSource === 'unavailable' || m.last <= 0 ? (
+                        <span className="num text-slate-500">—</span>
+                      ) : (
+                        <>
+                          <div className="num text-slate-300">{formatQuotePrice(m.high24h, m.quoteAsset)}</div>
+                          <div className="num text-[11px] text-slate-500">{formatQuotePrice(m.low24h, m.quoteAsset)}</div>
+                        </>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right num text-slate-300 hidden sm:table-cell">
-                      {m.quoteAsset === 'IDR'
-                        ? formatIdr(m.volQuote, { compact: true })
-                        : `$${m.volQuote.toLocaleString('en-US', { maximumFractionDigits: 0 })}`}
+                      {formatMarketVolume(m)}
                     </td>
                     <td className="py-3 px-4 hidden lg:table-cell">
                       <div className="flex justify-center">

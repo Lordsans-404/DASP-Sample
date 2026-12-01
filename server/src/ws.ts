@@ -2,6 +2,7 @@ import { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { DatabaseSync } from 'node:sqlite';
 import { MatchingEngine } from './engine/matchingEngine.js';
+import { toPublicTrade, TradeRecord } from './types.js';
 
 interface ClientMeta {
   ws: WebSocket;
@@ -15,6 +16,7 @@ interface ClientMeta {
 export interface WebSocketHub {
   wss: WebSocketServer;
   revokeSessionToken: (token: string) => void;
+  close: () => void;
 }
 
 export function attachWebSocketServer(
@@ -112,11 +114,16 @@ export function attachWebSocketServer(
                   pairId: ticker.tickerId,
                   ticker: engine.getTicker(ticker.tickerId) ?? ticker,
                   book,
-                  trades,
+                  trades: trades.map(toPublicTrade),
                   candleSources: engine.getCandleSources(ticker.tickerId),
                 },
               });
             });
+          }
+        } else if (msg.action === 'unsubscribe_pair') {
+          if (meta.subscribedPair && (!msg.pair || meta.subscribedPair === msg.pair.toLowerCase())) {
+            engine.untrackActivePair(meta.subscribedPair);
+            meta.subscribedPair = null;
           }
         } else if (msg.action === 'auth') {
           if (!msg.token) {
@@ -172,17 +179,18 @@ export function attachWebSocketServer(
       pairId: string;
       ticker: unknown;
       book: unknown;
-      trade?: unknown;
+      trade?: TradeRecord;
       candles: unknown;
       candleSources?: unknown;
     }) => {
+      const publicTrade = payload.trade ? toPublicTrade(payload.trade) : undefined;
       for (const c of clients) {
         if (c.subscribedPair === payload.pairId) {
           const uid = isClientSessionValid(c) ? c.userId! : undefined;
           const userBook = uid ? engine.getOrderBook(payload.pairId, 18, uid) : payload.book;
           sendSafe(c.ws, {
             type: 'pair_tick',
-            data: { ...payload, book: userBook },
+            data: { ...payload, trade: publicTrade, book: userBook },
           });
         }
       }
@@ -199,10 +207,14 @@ export function attachWebSocketServer(
     }
   });
 
-  engine.on('trades', (payload: { pairId: string; trades: unknown }) => {
+  engine.on('trades', (payload: { pairId: string; trades: TradeRecord[] }) => {
+    const publicPayload = {
+      pairId: payload.pairId,
+      trades: payload.trades.map(toPublicTrade),
+    };
     for (const c of clients) {
       if (c.subscribedPair === payload.pairId) {
-        sendSafe(c.ws, { type: 'trades', data: payload });
+        sendSafe(c.ws, { type: 'trades', data: publicPayload });
       }
     }
   });
@@ -224,5 +236,21 @@ export function attachWebSocketServer(
     }
   });
 
-  return { wss, revokeSessionToken };
+  const close = (): void => {
+    for (const c of clients) {
+      if (c.subscribedPair) {
+        engine.untrackActivePair(c.subscribedPair);
+        c.subscribedPair = null;
+      }
+      try {
+        c.ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    clients.clear();
+    wss.close();
+  };
+
+  return { wss, revokeSessionToken, close };
 }

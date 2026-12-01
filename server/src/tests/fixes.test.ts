@@ -852,27 +852,49 @@ test('Fix #1 (behavioral): tagged candle merge never mixes intervals/pairs, reje
 });
 
 test('Fix #2: cached Binance 1h candles are never mutated by subsequent stale simulation ticks', async () => {
-  const db = initDatabase(':memory:');
-  const feed = new LiveMarketFeed(true);
-  const engine = new MatchingEngine(db, feed);
+  const origFetch = globalThis.fetch;
+  const now = Date.now();
+  const baseMs = Math.floor(now / 3_600_000) * 3_600_000 - 299 * 3_600_000;
+  const rows = Array.from({ length: 300 }, (_, i) => [
+    baseMs + i * 3_600_000,
+    String(60000 + i * 5),
+    String(60150 + i * 5),
+    String(59850 + i * 5),
+    String(60050 + i * 5),
+    '42.5',
+    baseMs + (i + 1) * 3_600_000 - 1,
+  ]);
+  globalThis.fetch = (async () => new Response(JSON.stringify(rows), { status: 200 })) as typeof fetch;
 
-  // Fetch real 1h candles (populates feed cache)
-  const first = await engine.ensureLiveCandlesWithSource('btc_idr', '1h', 24);
-  assert.equal(first.dataSource, 'binance');
-  assert.equal(first.candles.length, 24);
-  const snapshotBefore = JSON.stringify(first.candles);
+  try {
+    const db = initDatabase(':memory:');
+    const feed = new LiveMarketFeed(true);
+    const engine = new MatchingEngine(db, feed);
 
-  // Make feed stale and run simulation ticks (mutating engine's local state.candles['1h'])
-  const pairsMap = (engine as unknown as { pairs: Map<string, { liveSyncedAt: number | null }> }).pairs;
-  pairsMap.get('btc_idr')!.liveSyncedAt = Date.now() - 60_000;
-  for (let i = 0; i < 5; i++) {
-    engine.runSimulationTick();
+    // Fetch 1h candles (populates feed cache)
+    const first = await engine.ensureLiveCandlesWithSource('btc_idr', '1h', 24);
+    assert.equal(first.dataSource, 'binance');
+    assert.equal(first.candles.length, 24);
+    const snapshotBefore = JSON.stringify(first.candles);
+
+    // Make feed stale and run simulation ticks
+    const pairsMap = (engine as unknown as { pairs: Map<string, { liveSyncedAt: number | null }> }).pairs;
+    pairsMap.get('btc_idr')!.liveSyncedAt = Date.now() - 60_000;
+    for (let i = 0; i < 5; i++) {
+      engine.runSimulationTick();
+    }
+
+    // Fetch 1h again within cache TTL -> must return the exact untouched Binance bars
+    const second = await engine.ensureLiveCandlesWithSource('btc_idr', '1h', 24);
+    assert.equal(second.dataSource, 'binance');
+    assert.equal(
+      JSON.stringify(second.candles),
+      snapshotBefore,
+      'Cached Binance candles must not be mutated by simulation ticks'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
   }
-
-  // Fetch 1h again within cache TTL -> must return the exact untouched Binance bars
-  const second = await engine.ensureLiveCandlesWithSource('btc_idr', '1h', 24);
-  assert.equal(second.dataSource, 'binance');
-  assert.equal(JSON.stringify(second.candles), snapshotBefore, 'Cached Binance candles must not be mutated by simulation ticks');
 });
 
 test('Fix #3: simulated sparkline points are cleared when ticker recovers to binance until real 1h reloads', () => {

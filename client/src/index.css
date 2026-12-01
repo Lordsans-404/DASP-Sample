@@ -50,23 +50,6 @@
   background: #334155;
 }
 
-@keyframes flashBull {
-  0% { background-color: rgba(14, 203, 129, 0.28); }
-  100% { background-color: transparent; }
-}
-
-@keyframes flashBear {
-  0% { background-color: rgba(246, 70, 93, 0.28); }
-  100% { background-color: transparent; }
-}
-
-.flash-bull {
-  animation: flashBull 0.45s ease-out;
-}
-.flash-bear {
-  animation: flashBear 0.45s ease-out;
-}
-
 .grid-bg {
   background-image:
     radial-gradient(ellipse 75% 50% at 50% -15%, rgba(0, 168, 243, 0.16), transparent 70%),

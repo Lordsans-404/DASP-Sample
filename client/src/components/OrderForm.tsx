@@ -4,6 +4,7 @@ import { Wallet } from 'lucide-react';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
 import { formatCrypto, formatIdr, formatQuotePrice } from '../lib/format';
+import { getOrderBlockedReason, isOrderSubmissionBlocked, isPairUnavailable } from '../lib/uiLogic';
 import { OrderBookSnapshot, OrderSide, OrderType, TickerSnapshot } from '../types';
 
 interface OrderFormProps {
@@ -14,22 +15,32 @@ interface OrderFormProps {
 }
 
 export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selectedPrice, onOrderPlaced }) => {
-  const { user, wallet, loginDemo, pushToast, refreshWallet } = useExchange();
+  const { user, wallet, loginDemo, pushToast, beginLocalOrderRequest, refreshWallet } = useExchange();
+
+  const pairUnavailable = isPairUnavailable(ticker);
+  const orderBlocked = isOrderSubmissionBlocked(ticker);
+  const orderBlockedReason = getOrderBlockedReason(ticker);
 
   const [side, setSide] = useState<OrderSide>('buy');
   const [orderType, setOrderType] = useState<OrderType>('limit');
-  const [priceStr, setPriceStr] = useState<string>(String(ticker.last));
+  const [priceStr, setPriceStr] = useState<string>(() => (isPairUnavailable(ticker) ? '' : String(ticker.last)));
   const [stopPriceStr, setStopPriceStr] = useState<string>('');
   const [amountStr, setAmountStr] = useState<string>('');
   const [quoteStr, setQuoteStr] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    setPriceStr(String(ticker.last));
+    setPriceStr(isPairUnavailable(ticker) ? '' : String(ticker.last));
     setStopPriceStr('');
     setAmountStr('');
     setQuoteStr('');
   }, [ticker.tickerId]);
+
+  useEffect(() => {
+    if (!pairUnavailable && priceStr === '' && ticker.last > 0) {
+      setPriceStr(String(ticker.last));
+    }
+  }, [pairUnavailable, ticker.last, priceStr]);
 
   useEffect(() => {
     if (selectedPrice !== null && Number.isFinite(selectedPrice)) {
@@ -134,13 +145,15 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || orderBlocked) return;
     setSubmitting(true);
     try {
+      const clientOrderId = beginLocalOrderRequest();
       const payload: Record<string, unknown> = {
         pair: ticker.tickerId,
         side,
         type: orderType,
+        clientOrderId,
       };
       if (orderType === 'market') {
         if (side === 'buy') {
@@ -156,7 +169,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
         }
       }
 
-      const res = await apiRequest<{ order: { status: string; amount: number; price: number } }>('/api/orders', {
+      const res = await apiRequest<{ order: { id: string; status: string; amount: number; price: number } }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
@@ -272,7 +285,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
                 required
                 value={stopPriceStr}
                 onChange={(e) => setStopPriceStr(e.target.value)}
-                placeholder={side === 'buy' ? `> ${ticker.last}` : `< ${ticker.last}`}
+                placeholder={pairUnavailable ? '—' : side === 'buy' ? `> ${ticker.last}` : `< ${ticker.last}`}
                 className="w-full num text-xs bg-[#070A0F] border border-slate-800 focus:border-[#00A8F3] rounded-lg px-3 py-2 pr-14 text-white outline-none"
               />
               <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-slate-500">
@@ -280,7 +293,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
               </span>
             </div>
             <div className="text-[10px] text-amber-300/90 mt-1">
-              {side === 'buy'
+              {pairUnavailable
+                ? 'Reference price unavailable — stop trigger disabled until live feed syncs'
+                : side === 'buy'
                 ? `Rule: Buy stop must be strictly above last price (${formatQuotePrice(ticker.last, ticker.quoteAsset)})`
                 : `Rule: Sell stop must be strictly below last price (${formatQuotePrice(ticker.last, ticker.quoteAsset)})`}
             </div>
@@ -294,8 +309,11 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
             {orderType !== 'market' && (
               <button
                 type="button"
-                onClick={() => setPriceStr(String(ticker.last))}
-                className="text-[#00A8F3] hover:underline cursor-pointer normal-case"
+                disabled={pairUnavailable}
+                onClick={() => {
+                  if (!pairUnavailable) setPriceStr(String(ticker.last));
+                }}
+                className="text-[#00A8F3] hover:underline cursor-pointer normal-case disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 Last
               </button>
@@ -305,7 +323,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
             <div className="w-full text-xs bg-[#090E16] border border-slate-800/70 rounded-lg px-3 py-2 text-slate-400 flex justify-between">
               <span>Best Book Price</span>
               <span className="num text-slate-300">
-                ≈ {formatQuotePrice(effPrice, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}
+                {pairUnavailable || effPrice <= 0
+                  ? '—'
+                  : `≈ ${formatQuotePrice(effPrice, ticker.quoteAsset, ticker.quoteAsset === 'IDR')}`}
               </span>
             </div>
           ) : (
@@ -421,12 +441,19 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
           </div>
         </div>
 
+        {/* Feed Unavailable / Stale Notice (R3-4) */}
+        {orderBlockedReason && (
+          <div className="rounded-lg bg-rose-500/10 border border-rose-400/35 px-2.5 py-2 text-[11px] text-rose-200 leading-snug">
+            {orderBlockedReason}
+          </div>
+        )}
+
         {/* Submit / Auth Gate */}
         {user ? (
           <button
             type="submit"
-            disabled={submitting}
-            className={`w-full py-2.5 rounded-lg font-display font-bold text-xs tracking-wide transition-all cursor-pointer disabled:opacity-50 ${
+            disabled={submitting || orderBlocked}
+            className={`w-full py-2.5 rounded-lg font-display font-bold text-xs tracking-wide transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
               side === 'buy'
                 ? 'bg-[#0ECB81] hover:bg-[#10DF8E] text-slate-950'
                 : 'bg-[#F6465D] hover:bg-[#FF556C] text-white'
@@ -434,6 +461,10 @@ export const OrderForm: React.FC<OrderFormProps> = ({ ticker, orderBook, selecte
           >
             {submitting
               ? 'Simulating Order...'
+              : orderBlocked
+              ? pairUnavailable
+                ? 'Feed Unavailable — Orders Paused'
+                : 'Feed Stale — Orders Paused'
               : `Simulate ${side === 'buy' ? 'Buy' : 'Sell'} ${ticker.baseAsset} (${orderType.replace('_', '-')})`}
           </button>
         ) : (

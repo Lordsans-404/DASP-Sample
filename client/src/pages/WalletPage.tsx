@@ -14,6 +14,7 @@ import { SimulatedNotice } from '../components/DemoBanner';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
 import { formatCrypto, formatDateTime, formatIdr } from '../lib/format';
+import { formatWithdrawalToastDetail, getLedgerAmountBreakdown } from '../lib/uiLogic';
 import { TransactionRecord, WalletAsset } from '../types';
 
 interface ChannelInfo {
@@ -112,11 +113,7 @@ export const WalletPage: React.FC = () => {
         pushToast(
           'success',
           `Simulated ${modal.asset.asset} withdrawal recorded`,
-          `Deducted ${
-            modal.asset.asset === 'IDR'
-              ? formatIdr(res.transaction.netAmount)
-              : `${formatCrypto(res.transaction.netAmount, 6)} ${modal.asset.asset}`
-          } virtual balance; no funds were moved (${res.transaction.referenceCode})`
+          formatWithdrawalToastDetail(res.transaction)
         );
       }
       setModal(null);
@@ -140,9 +137,9 @@ export const WalletPage: React.FC = () => {
   const topAllocations = useMemo(() => {
     const total = wallet?.summary.totalIdr || 1;
     return (wallet?.assets ?? [])
-      .filter((a) => a.valueIdr > 0)
+      .filter((a) => a.valueIdr !== null && a.valueIdr > 0)
       .slice(0, 5)
-      .map((a) => ({ ...a, pct: (a.valueIdr / total) * 100 }));
+      .map((a) => ({ ...a, pct: ((a.valueIdr ?? 0) / total) * 100 }));
   }, [wallet]);
 
   if (!user) {
@@ -193,12 +190,22 @@ export const WalletPage: React.FC = () => {
             {hideBalances ? 'Rp •••••••••' : formatIdr(wallet?.summary.totalIdr ?? 0)}
           </div>
           <div className="num text-xs text-slate-400">
-            ≈ {hideBalances ? '•••• BTC' : `${formatCrypto(wallet?.summary.totalBtc ?? 0, 6)} virtual BTC`} · Virtual
-            Available IDR:{' '}
+            ≈{' '}
+            {hideBalances
+              ? '•••• BTC'
+              : wallet?.summary.totalBtc === null || wallet?.summary.totalBtc === undefined
+              ? 'BTC valuation unavailable'
+              : `${formatCrypto(wallet.summary.totalBtc, 6)} virtual BTC`}{' '}
+            · Virtual Available IDR:{' '}
             <span className="text-[#0ECB81] font-semibold">
               {hideBalances ? '••••' : formatIdr(wallet?.summary.availableIdr ?? 0)}
             </span>
           </div>
+          {wallet?.summary.hasUnavailablePrices && (
+            <div className="text-[11px] text-amber-300/90">
+              Excluded from total (price unavailable): {(wallet.summary.unavailableAssets ?? []).join(', ')}
+            </div>
+          )}
         </div>
 
         <div className="lg:col-span-6 flex flex-col gap-4">
@@ -304,7 +311,11 @@ export const WalletPage: React.FC = () => {
                     {hideBalances ? '••••' : a.asset === 'IDR' ? '—' : formatCrypto(a.staked, 6)}
                   </td>
                   <td className="py-3 px-4 text-right num font-bold text-white">
-                    {hideBalances ? '••••' : formatIdr(a.valueIdr)}
+                    {hideBalances
+                      ? '••••'
+                      : a.priceUnavailable || a.valueIdr === null
+                      ? <span className="text-slate-500 font-normal">Unavailable</span>
+                      : formatIdr(a.valueIdr)}
                   </td>
                   <td className="py-3 px-5 text-right">
                     <div className="inline-flex items-center gap-1.5">
@@ -350,36 +361,43 @@ export const WalletPage: React.FC = () => {
                 <th className="py-2.5 px-3">Type</th>
                 <th className="py-2.5 px-3">Asset</th>
                 <th className="py-2.5 px-3">Demo Channel</th>
-                <th className="py-2.5 px-3 text-right">Virtual Amount</th>
+                <th className="py-2.5 px-3 text-right">Gross Amount</th>
                 <th className="py-2.5 px-3 text-right">Sim Fee</th>
+                <th className="py-2.5 px-3 text-right">Net Amount</th>
                 <th className="py-2.5 px-3">Reference</th>
                 <th className="py-2.5 px-5 text-right">Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/40">
-              {transactions.map((tx) => (
-                <tr key={tx.id}>
-                  <td className="py-2.5 px-5 num text-slate-400">{formatDateTime(tx.createdAt)}</td>
-                  <td className="py-2.5 px-3 uppercase font-bold text-slate-200">{tx.type.replace('_', ' ')}</td>
-                  <td className="py-2.5 px-3 font-bold text-white">{tx.asset}</td>
-                  <td className="py-2.5 px-3 text-slate-300">{tx.channel}</td>
-                  <td className="py-2.5 px-3 text-right num text-white font-semibold">
-                    {tx.asset === 'IDR' ? formatIdr(tx.netAmount) : formatCrypto(tx.netAmount, 6)}
-                  </td>
-                  <td className="py-2.5 px-3 text-right num text-slate-400">
-                    {tx.asset === 'IDR' ? formatIdr(tx.fee) : formatCrypto(tx.fee, 6)}
-                  </td>
-                  <td className="py-2.5 px-3 num text-slate-400">{tx.referenceCode}</td>
-                  <td className="py-2.5 px-5 text-right">
-                    <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-bold uppercase text-[10px]">
-                      SIMULATED
-                    </span>
-                  </td>
-                </tr>
-              ))}
+              {transactions.map((tx) => {
+                const { gross, fee, net } = getLedgerAmountBreakdown(tx);
+                return (
+                  <tr key={tx.id}>
+                    <td className="py-2.5 px-5 num text-slate-400">{formatDateTime(tx.createdAt)}</td>
+                    <td className="py-2.5 px-3 uppercase font-bold text-slate-200">{tx.type.replace('_', ' ')}</td>
+                    <td className="py-2.5 px-3 font-bold text-white">{tx.asset}</td>
+                    <td className="py-2.5 px-3 text-slate-300">{tx.channel}</td>
+                    <td className="py-2.5 px-3 text-right num text-slate-200 font-medium">
+                      {tx.asset === 'IDR' ? formatIdr(gross) : formatCrypto(gross, 6)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right num text-slate-400">
+                      {tx.asset === 'IDR' ? formatIdr(fee) : formatCrypto(fee, 6)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right num text-white font-semibold">
+                      {tx.asset === 'IDR' ? formatIdr(net) : formatCrypto(net, 6)}
+                    </td>
+                    <td className="py-2.5 px-3 num text-slate-400">{tx.referenceCode}</td>
+                    <td className="py-2.5 px-5 text-right">
+                      <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-bold uppercase text-[10px]">
+                        SIMULATED
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
               {transactions.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="py-8 text-center text-slate-500">
+                  <td colSpan={9} className="py-8 text-center text-slate-500">
                     No simulated wallet events yet.
                   </td>
                 </tr>

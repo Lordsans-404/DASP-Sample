@@ -2,7 +2,8 @@ export type OrderSide = 'buy' | 'sell';
 export type OrderType = 'limit' | 'market' | 'stop_limit';
 export type OrderStatus = 'open' | 'partial' | 'filled' | 'cancelled';
 export type CandleInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
-export type DataSourceKind = 'binance' | 'fx_derived' | 'simulated';
+export type DataSourceKind = 'binance' | 'fx_derived' | 'simulated' | 'stale' | 'unavailable';
+export type CandleSourceKind = 'binance' | 'simulated' | 'stale' | 'unavailable';
 
 export interface MarketConfig {
   id: string; // e.g. 'btcidr'
@@ -87,6 +88,7 @@ export interface OrderRecord {
   amount: number;
   filled: number;
   remaining: number;
+  lockedRemaining: number;
   quoteSpent: number;
   fee: number;
   status: OrderStatus;
@@ -106,7 +108,31 @@ export interface TradeRecord {
   buyerUserId: string | null;
   sellerUserId: string | null;
   fee: number;
+  buyerFee?: number;
+  sellerFee?: number;
   createdAt: number;
+}
+
+export interface PublicTradeRecord {
+  id: string;
+  pairId: string;
+  price: number;
+  amount: number;
+  quoteVolume: number;
+  side: OrderSide;
+  createdAt: number;
+}
+
+export function toPublicTrade(t: TradeRecord): PublicTradeRecord {
+  return {
+    id: t.id,
+    pairId: t.pairId,
+    price: t.price,
+    amount: t.amount,
+    quoteVolume: t.quoteVolume,
+    side: t.side,
+    createdAt: t.createdAt,
+  };
 }
 
 export interface CandleRecord {

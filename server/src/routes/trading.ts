@@ -6,6 +6,22 @@ import { MatchingEngine } from '../engine/matchingEngine.js';
 import { AuthedRequest } from '../middleware/auth.js';
 import { OrderSide, OrderType } from '../types.js';
 
+function asBodyObject(body: unknown): Record<string, unknown> {
+  return body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+}
+
+function parseOptionalNumber(val: unknown, fieldName: string): number | undefined {
+  if (val === undefined) return undefined;
+  if (typeof val !== 'number' && (typeof val !== 'string' || val.trim() === '')) {
+    throw new Error(`${fieldName} must be a valid number`);
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) {
+    throw new Error(`${fieldName} must be a finite number`);
+  }
+  return n;
+}
+
 export function createTradingRouter(
   db: DatabaseSync,
   engine: MatchingEngine,
@@ -16,29 +32,27 @@ export function createTradingRouter(
   // Place Spot Order (Limit, Market, Stop-Limit)
   router.post('/orders', requireAuth, (req: AuthedRequest, res) => {
     try {
-      const { pair, side, type, price, stopPrice, amount, quoteAmount } = req.body as {
-        pair?: string;
-        side?: OrderSide;
-        type?: OrderType;
-        price?: number;
-        stopPrice?: number;
-        amount?: number;
-        quoteAmount?: number;
-      };
-      if (!pair || !side || !type) {
-        res.status(400).json({ error: 'pair, side, and type are required' });
+      const body = asBodyObject(req.body);
+      const { pair, side, type, price, stopPrice, amount, quoteAmount, clientOrderId } = body;
+      if (typeof pair !== 'string' || typeof side !== 'string' || typeof type !== 'string' || !pair.trim()) {
+        res.status(400).json({ error: 'pair, side, and type must be non-empty strings' });
+        return;
+      }
+      if (clientOrderId !== undefined && (typeof clientOrderId !== 'string' || clientOrderId.length > 128)) {
+        res.status(400).json({ error: 'clientOrderId must be a string up to 128 characters' });
         return;
       }
 
       const result = engine.placeOrder({
         userId: req.user!.id,
-        pair,
-        side,
-        type,
-        price: price !== undefined ? Number(price) : undefined,
-        stopPrice: stopPrice !== undefined ? Number(stopPrice) : undefined,
-        amount: amount !== undefined ? Number(amount) : undefined,
-        quoteAmount: quoteAmount !== undefined ? Number(quoteAmount) : undefined,
+        pair: pair.trim(),
+        side: side as OrderSide,
+        type: type as OrderType,
+        price: parseOptionalNumber(price, 'price'),
+        stopPrice: parseOptionalNumber(stopPrice, 'stopPrice'),
+        amount: parseOptionalNumber(amount, 'amount'),
+        quoteAmount: parseOptionalNumber(quoteAmount, 'quoteAmount'),
+        clientOrderId: typeof clientOrderId === 'string' && clientOrderId.trim() ? clientOrderId.trim() : undefined,
       });
 
       res.status(201).json(result);
@@ -120,16 +134,20 @@ export function createTradingRouter(
     const rows = db.prepare(sql).all(...params) as Record<string, unknown>[];
 
     res.json({
-      trades: rows.map((r) => ({
-        id: String(r.id),
-        pairId: String(r.pair_id),
-        price: Number(r.price),
-        amount: Number(r.amount),
-        quoteVolume: Number(r.quote_volume),
-        side: String(r.buyer_user_id) === req.user!.id ? 'buy' : 'sell',
-        fee: Number(r.fee),
-        createdAt: Number(r.created_at),
-      })),
+      trades: rows.map((r) => {
+        const isBuyer = String(r.buyer_user_id) === req.user!.id;
+        const userFee = isBuyer ? Number(r.buyer_fee ?? r.fee) : Number(r.seller_fee ?? r.fee);
+        return {
+          id: String(r.id),
+          pairId: String(r.pair_id),
+          price: Number(r.price),
+          amount: Number(r.amount),
+          quoteVolume: Number(r.quote_volume),
+          side: isBuyer ? 'buy' : 'sell',
+          fee: userFee,
+          createdAt: Number(r.created_at),
+        };
+      }),
     });
   });
 
@@ -152,10 +170,19 @@ export function createTradingRouter(
   });
 
   router.post('/alarms', requireAuth, (req: AuthedRequest, res) => {
-    const { pair, targetPrice } = req.body as { pair?: string; targetPrice?: number };
-    const market = pair ? resolveMarket(pair) : undefined;
+    const body = asBodyObject(req.body);
+    const { pair, targetPrice } = body;
+    if (typeof pair !== 'string' || !pair.trim()) {
+      res.status(400).json({ error: 'Valid trading pair string is required' });
+      return;
+    }
+    const market = resolveMarket(pair.trim());
     if (!market) {
       res.status(400).json({ error: 'Valid trading pair is required' });
+      return;
+    }
+    if (typeof targetPrice !== 'number' && (typeof targetPrice !== 'string' || targetPrice.trim() === '')) {
+      res.status(400).json({ error: 'Valid target price is required' });
       return;
     }
     const target = Number(targetPrice);
@@ -163,7 +190,19 @@ export function createTradingRouter(
       res.status(400).json({ error: 'Valid target price is required' });
       return;
     }
-    const ticker = engine.getTicker(market.tickerId)!;
+    const ticker = engine.getTicker(market.tickerId);
+    if (!ticker || ticker.dataSource === 'unavailable' || ticker.last <= 0) {
+      res.status(409).json({
+        error: `Reference price for ${market.baseAsset}/${market.quoteAsset} is currently unavailable; price alarms cannot be created until live prices sync`,
+      });
+      return;
+    }
+    if (ticker.dataSource === 'stale') {
+      res.status(409).json({
+        error: `Reference price for ${market.baseAsset}/${market.quoteAsset} is currently stale; price alarms are paused until live feed recovers`,
+      });
+      return;
+    }
     const direction = target >= ticker.last ? 'above' : 'below';
     const id = `alm_${crypto.randomBytes(6).toString('hex')}`;
     const now = Date.now();

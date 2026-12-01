@@ -6,9 +6,17 @@ import { SimulatedNotice } from '../components/DemoBanner';
 import { useExchange } from '../context/ExchangeContext';
 import { apiRequest } from '../lib/api';
 import { formatCrypto, formatIdr } from '../lib/format';
+import {
+  formatLiteOptionLabel,
+  formatUnavailableAwareChangePct,
+  getOrderBlockedReason,
+  isOrderSubmissionBlocked,
+  isPairUnavailable,
+  resolveLiteInputOnPairChange,
+} from '../lib/uiLogic';
 
 export const LitePage: React.FC = () => {
-  const { markets, user, wallet, loginDemo, pushToast, refreshWallet } = useExchange();
+  const { markets, user, wallet, loginDemo, pushToast, beginLocalOrderRequest, refreshWallet } = useExchange();
   const idrMarkets = useMemo(() => markets.filter((m) => m.quoteAsset === 'IDR'), [markets]);
 
   const [side, setSide] = useState<'buy' | 'sell'>('buy');
@@ -21,36 +29,50 @@ export const LitePage: React.FC = () => {
     [idrMarkets, selectedPair]
   );
 
+  // P3-7: Recalculate/reset sell quantity whenever the selected asset changes
+  const handleSelectPair = (nextPairId: string) => {
+    setSelectedPair(nextPairId);
+    const nextMarket = idrMarkets.find((m) => m.tickerId === nextPairId);
+    const nextCoinAvail = nextMarket
+      ? wallet?.assets.find((a) => a.asset === nextMarket.baseAsset)?.available ?? 0
+      : 0;
+    setInputValue((prev) => resolveLiteInputOnPairChange(side, prev, nextCoinAvail));
+  };
+
   const idrAvail = wallet?.assets.find((a) => a.asset === 'IDR')?.available ?? 0;
   const coinAvail = market ? wallet?.assets.find((a) => a.asset === market.baseAsset)?.available ?? 0 : 0;
 
   const numInput = Number(inputValue) || 0;
-  const execRate = market ? (side === 'buy' ? market.sell : market.buy) : 0;
+  const marketUnavailable = isPairUnavailable(market);
+  const orderBlocked = isOrderSubmissionBlocked(market);
+  const orderBlockedReason = getOrderBlockedReason(market);
+  const execRate = market && !marketUnavailable ? (side === 'buy' ? market.sell : market.buy) : 0;
   const feeRate = 0.0025;
 
   const estReceive = useMemo(() => {
-    if (!market || execRate <= 0 || numInput <= 0) return 0;
+    if (!market || marketUnavailable || execRate <= 0 || numInput <= 0) return 0;
     if (side === 'buy') {
       return (numInput / execRate) * (1 - feeRate);
     }
     return numInput * execRate * (1 - feeRate);
-  }, [market, execRate, numInput, side]);
+  }, [market, marketUnavailable, execRate, numInput, side]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!market) return;
+    if (!market || orderBlocked) return;
     if (!user) {
       await loginDemo();
       return;
     }
     setSubmitting(true);
     try {
+      const clientOrderId = beginLocalOrderRequest();
       const payload =
         side === 'buy'
-          ? { pair: market.tickerId, side: 'buy', type: 'market', quoteAmount: numInput }
-          : { pair: market.tickerId, side: 'sell', type: 'market', amount: numInput };
+          ? { pair: market.tickerId, side: 'buy', type: 'market', quoteAmount: numInput, clientOrderId }
+          : { pair: market.tickerId, side: 'sell', type: 'market', amount: numInput, clientOrderId };
 
-      const res = await apiRequest<{ order: { amount: number; price: number; quoteSpent: number } }>('/api/orders', {
+      const res = await apiRequest<{ order: { id: string; amount: number; price: number; quoteSpent: number } }>('/api/orders', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
@@ -132,40 +154,43 @@ export const LitePage: React.FC = () => {
             Select Demo Asset
           </label>
           <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 mb-2.5">
-            {idrMarkets.slice(0, 6).map((m) => (
-              <button
-                key={m.tickerId}
-                type="button"
-                onClick={() => setSelectedPair(m.tickerId)}
-                className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
-                  selectedPair === m.tickerId
-                    ? 'bg-[#00A8F3]/14 border-[#00A8F3]/50 text-white'
-                    : 'bg-[#070A0F] border-slate-800 text-slate-400 hover:border-slate-700'
-                }`}
-              >
-                <div className="flex items-center gap-1.5">
-                  <CoinBadge symbol={m.baseAsset} color={m.accentColor} size="xs" />
-                  <span className="font-display font-bold text-xs">{m.baseAsset}</span>
-                </div>
-                <div
-                  className={`num text-[10px] mt-1 font-semibold ${
-                    m.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+            {idrMarkets.slice(0, 6).map((m) => {
+              const changeLabel = formatUnavailableAwareChangePct(m);
+              const isDash = changeLabel === '—';
+              return (
+                <button
+                  key={m.tickerId}
+                  type="button"
+                  onClick={() => handleSelectPair(m.tickerId)}
+                  className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                    selectedPair === m.tickerId
+                      ? 'bg-[#00A8F3]/14 border-[#00A8F3]/50 text-white'
+                      : 'bg-[#070A0F] border-slate-800 text-slate-400 hover:border-slate-700'
                   }`}
                 >
-                  {m.changePercent24h >= 0 ? '+' : ''}
-                  {m.changePercent24h.toFixed(2)}%
-                </div>
-              </button>
-            ))}
+                  <div className="flex items-center gap-1.5">
+                    <CoinBadge symbol={m.baseAsset} color={m.accentColor} size="xs" />
+                    <span className="font-display font-bold text-xs">{m.baseAsset}</span>
+                  </div>
+                  <div
+                    className={`num text-[10px] mt-1 font-semibold ${
+                      isDash ? 'text-slate-500' : m.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                    }`}
+                  >
+                    {changeLabel}
+                  </div>
+                </button>
+              );
+            })}
           </div>
           <select
             value={selectedPair}
-            onChange={(e) => setSelectedPair(e.target.value)}
+            onChange={(e) => handleSelectPair(e.target.value)}
             className="w-full bg-[#070A0F] border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-white outline-none focus:border-[#00A8F3]"
           >
             {idrMarkets.map((m) => (
               <option key={m.tickerId} value={m.tickerId}>
-                {m.baseAsset}/IDR — {m.name} ({formatIdr(m.last)})
+                {formatLiteOptionLabel(m)}
               </option>
             ))}
           </select>
@@ -237,11 +262,15 @@ export const LitePage: React.FC = () => {
           <div className="flex justify-between text-xs text-slate-400 mb-1">
             <span>Estimated Virtual Receive</span>
             <span className="num">
-              1 {market.baseAsset} ≈ {formatIdr(execRate)}
+              1 {market.baseAsset} ≈ {marketUnavailable || execRate <= 0 ? '—' : formatIdr(execRate)}
             </span>
           </div>
-          <div className="num text-2xl font-bold text-[#0ECB81]">
-            {side === 'buy' ? `${formatCrypto(estReceive, 6)} ${market.baseAsset}` : formatIdr(estReceive)}
+          <div className={`num text-2xl font-bold ${marketUnavailable || execRate <= 0 ? 'text-slate-500' : 'text-[#0ECB81]'}`}>
+            {marketUnavailable || execRate <= 0
+              ? '—'
+              : side === 'buy'
+              ? `${formatCrypto(estReceive, 6)} ${market.baseAsset}`
+              : formatIdr(estReceive)}
           </div>
           <div className="flex items-center justify-between text-[11px] text-slate-500 mt-2 pt-2 border-t border-slate-800/70">
             <span className="flex items-center gap-1">
@@ -251,10 +280,16 @@ export const LitePage: React.FC = () => {
           </div>
         </div>
 
+        {orderBlockedReason && (
+          <div className="rounded-xl bg-rose-500/10 border border-rose-400/35 px-3.5 py-2.5 text-xs text-rose-200">
+            {orderBlockedReason}
+          </div>
+        )}
+
         <button
           type="submit"
-          disabled={submitting || numInput <= 0}
-          className={`w-full py-3.5 rounded-xl font-display font-bold text-sm transition-all cursor-pointer disabled:opacity-50 ${
+          disabled={submitting || orderBlocked || numInput <= 0}
+          className={`w-full py-3.5 rounded-xl font-display font-bold text-sm transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
             side === 'buy'
               ? 'bg-[#0ECB81] hover:bg-[#10DF8E] text-slate-950'
               : 'bg-[#F6465D] hover:bg-[#FF556C] text-white'
@@ -262,6 +297,10 @@ export const LitePage: React.FC = () => {
         >
           {submitting
             ? 'Simulating Order...'
+            : orderBlocked
+            ? marketUnavailable
+              ? 'Feed Unavailable — Orders Paused'
+              : 'Feed Stale — Orders Paused'
             : !user
             ? 'Shared Demo Login & Continue'
             : side === 'buy'

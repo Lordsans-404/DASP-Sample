@@ -12,6 +12,18 @@ import { MatchingEngine } from '../engine/matchingEngine.js';
 import { AuthedRequest } from '../middleware/auth.js';
 
 const MAX_DEMO_DEPOSIT_IDR = 10_000_000_000; // Rp 10B virtual cap per demo deposit request
+const MAX_DEMO_DEPOSIT_24H_IDR = 50_000_000_000; // Rp 50B cumulative virtual cap per 24h per user (P3-6)
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function asBodyObject(body: unknown): Record<string, unknown> {
+  return body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+}
+
+function parsePositiveNumber(val: unknown): number | null {
+  if (typeof val !== 'number' && (typeof val !== 'string' || val.trim() === '')) return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 
 function computeAccruedReward(amount: number, apy: number, elapsedMs: number): number {
   const yearMs = 365 * 24 * 60 * 60 * 1000;
@@ -45,17 +57,23 @@ export function createWalletRouter(
       stakedMap.set(sr.asset.toUpperCase(), Number(sr.total));
     }
 
-    const btcIdr = engine.getAssetPriceInIdr('BTC') || 1_548_500_000;
+    const btcIdr = engine.getAssetPriceInIdrOrNull('BTC');
     let totalIdr = 0;
     let availableIdr = 0;
+    const unavailableAssets: string[] = [];
 
     const assets = [...ASSET_META.entries()].map(([symbol, meta]) => {
       const bal = balMap.get(symbol) ?? { available: 0, locked: 0 };
       const staked = stakedMap.get(symbol) ?? 0;
       const total = bal.available + bal.locked + staked;
-      const priceIdr = engine.getAssetPriceInIdr(symbol);
-      const valueIdr = total * priceIdr;
-      totalIdr += valueIdr;
+      const priceIdr = engine.getAssetPriceInIdrOrNull(symbol);
+      const priceUnavailable = priceIdr === null;
+      const valueIdr = priceIdr !== null ? total * priceIdr : null;
+      if (valueIdr !== null) {
+        totalIdr += valueIdr;
+      } else if (total > 0) {
+        unavailableAssets.push(symbol);
+      }
       if (symbol === 'IDR') availableIdr = bal.available;
 
       const ticker = symbol === 'IDR' ? null : engine.getTicker(`${symbol.toLowerCase()}_idr`);
@@ -70,7 +88,8 @@ export function createWalletRouter(
         total,
         priceIdr,
         valueIdr,
-        changePercent24h: ticker?.changePercent24h ?? 0,
+        priceUnavailable,
+        changePercent24h: ticker && ticker.dataSource !== 'unavailable' ? ticker.changePercent24h : 0,
         networks: meta.networks,
       };
     });
@@ -78,46 +97,88 @@ export function createWalletRouter(
     assets.sort((a, b) => {
       if (a.asset === 'IDR') return -1;
       if (b.asset === 'IDR') return 1;
-      return b.valueIdr - a.valueIdr;
+      return (b.valueIdr ?? -1) - (a.valueIdr ?? -1);
     });
 
     res.json({
       simulated: true,
       summary: {
         totalIdr,
-        totalBtc: btcIdr > 0 ? totalIdr / btcIdr : 0,
+        totalBtc: btcIdr !== null && btcIdr > 0 ? totalIdr / btcIdr : null,
         availableIdr,
+        hasUnavailablePrices: unavailableAssets.length > 0,
+        unavailableAssets,
       },
       assets,
     });
   });
 
-  // Simulated demo deposit (virtual faucet with per-request cap — no real transfer)
+  // Simulated demo deposit (virtual faucet with per-request + 24h cumulative cap — no real transfer)
   router.post('/wallets/deposit', requireAuth, (req: AuthedRequest, res) => {
-    const { asset, amount, channel } = req.body as {
-      asset?: string;
-      amount?: number;
-      channel?: string;
-    };
-    const sym = (asset ?? 'IDR').toUpperCase();
-    const numAmt = Number(amount);
+    const body = asBodyObject(req.body);
+    const { asset, amount, channel } = body;
+    if (asset !== undefined && typeof asset !== 'string') {
+      res.status(400).json({ error: 'asset must be a string' });
+      return;
+    }
+    if (channel !== undefined && typeof channel !== 'string') {
+      res.status(400).json({ error: 'channel must be a string' });
+      return;
+    }
+
+    const sym = (asset ?? 'IDR').trim().toUpperCase();
+    const numAmt = parsePositiveNumber(amount);
 
     if (!ASSET_META.has(sym)) {
       res.status(400).json({ error: `Unsupported asset: ${sym}` });
       return;
     }
-    if (!Number.isFinite(numAmt) || numAmt <= 0) {
+    if (numAmt === null) {
       res.status(400).json({ error: 'Valid virtual deposit amount is required' });
       return;
     }
 
-    // Per-request faucet cap (A4)
-    const priceIdr = engine.getAssetPriceInIdr(sym) || 1;
+    // Per-request faucet cap (A4 + R2-4)
+    const priceIdr = engine.getAssetPriceInIdrOrNull(sym);
+    if (priceIdr === null) {
+      res.status(400).json({
+        error: `Reference price for ${sym} is currently unavailable; virtual deposit paused until feed recovers`,
+      });
+      return;
+    }
     const estValueIdr = numAmt * priceIdr;
     if (estValueIdr > MAX_DEMO_DEPOSIT_IDR) {
       const maxAssetAmt = Number((MAX_DEMO_DEPOSIT_IDR / priceIdr).toPrecision(4));
       res.status(400).json({
         error: `Demo deposit exceeds per-request maximum (Rp ${MAX_DEMO_DEPOSIT_IDR.toLocaleString('id-ID')} equivalent / ~${maxAssetAmt} ${sym})`,
+      });
+      return;
+    }
+
+    // P3-6 & R3-5: Cumulative 24h demo faucet cap per user using persisted deposit IDR valuation (never fallback to || 1)
+    const recentDeposits = db
+      .prepare(
+        `SELECT asset, amount, value_idr FROM transactions WHERE user_id = ? AND type = 'deposit' AND channel != 'DEMO_STARTER' AND created_at > ?`
+      )
+      .all(req.user!.id, Date.now() - DAY_MS) as { asset: string; amount: number; value_idr: number | null }[];
+    let used24hIdr = 0;
+    for (const d of recentDeposits) {
+      if (d.value_idr !== null && d.value_idr !== undefined && Number.isFinite(Number(d.value_idr)) && Number(d.value_idr) >= 0) {
+        used24hIdr += Number(d.value_idr);
+        continue;
+      }
+      const p = engine.getAssetPriceInIdrOrNull(String(d.asset));
+      if (p === null) {
+        res.status(409).json({
+          error: `Cannot verify 24h virtual faucet cap while reference price for earlier ${String(d.asset)} deposit is unavailable; virtual deposit paused until feed recovers`,
+        });
+        return;
+      }
+      used24hIdr += Number(d.amount) * p;
+    }
+    if (used24hIdr + estValueIdr > MAX_DEMO_DEPOSIT_24H_IDR) {
+      res.status(400).json({
+        error: `Demo deposit exceeds 24h cumulative virtual faucet cap (Rp ${MAX_DEMO_DEPOSIT_24H_IDR.toLocaleString('id-ID')} equivalent)`,
       });
       return;
     }
@@ -155,9 +216,9 @@ export function createWalletRouter(
     runInTransaction(db, () => {
       creditWallet(db, req.user!.id, sym, netAmount);
       db.prepare(
-        `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, channel, destination, reference_code, status, created_at)
-         VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?, ?, ?, 'simulated', ?)`
-      ).run(txId, req.user!.id, sym, numAmt, fee, netAmount, channelId, destination, refCode, now);
+        `INSERT INTO transactions (id, user_id, type, asset, amount, fee, net_amount, value_idr, channel, destination, reference_code, status, created_at)
+         VALUES (?, ?, 'deposit', ?, ?, ?, ?, ?, ?, ?, ?, 'simulated', ?)`
+      ).run(txId, req.user!.id, sym, numAmt, fee, netAmount, estValueIdr, channelId, destination, refCode, now);
     });
 
     res.status(201).json({
@@ -180,21 +241,25 @@ export function createWalletRouter(
 
   // Simulated demo withdrawal (no real bank or blockchain transfer)
   router.post('/wallets/withdraw', requireAuth, (req: AuthedRequest, res) => {
-    const { asset, amount, channel } = req.body as {
-      asset?: string;
-      amount?: number;
-      channel?: string;
-      destination?: string;
-    };
+    const body = asBodyObject(req.body);
+    const { asset, amount, channel } = body;
+    if (asset !== undefined && typeof asset !== 'string') {
+      res.status(400).json({ error: 'asset must be a string' });
+      return;
+    }
+    if (channel !== undefined && typeof channel !== 'string') {
+      res.status(400).json({ error: 'channel must be a string' });
+      return;
+    }
 
-    const sym = (asset ?? 'IDR').toUpperCase();
-    const numAmt = Number(amount);
+    const sym = (asset ?? 'IDR').trim().toUpperCase();
+    const numAmt = parsePositiveNumber(amount);
 
     if (!ASSET_META.has(sym)) {
       res.status(400).json({ error: `Unsupported asset: ${sym}` });
       return;
     }
-    if (!Number.isFinite(numAmt) || numAmt <= 0) {
+    if (numAmt === null) {
       res.status(400).json({ error: 'Valid simulated withdrawal amount is required' });
       return;
     }
@@ -314,7 +379,7 @@ export function createWalletRouter(
       simulated: true,
       products: EARN_PRODUCTS.map((p) => ({
         ...p,
-        priceIdr: engine.getAssetPriceInIdr(p.asset),
+        priceIdr: engine.getAssetPriceInIdrOrNull(p.asset),
       })),
     });
   });
@@ -333,7 +398,8 @@ export function createWalletRouter(
       const liveDelta = status === 'active' ? computeAccruedReward(amount, apy, Math.max(0, now - lastAccrued)) : 0;
       const totalAccrued = Number(r.accrued_reward) + liveDelta;
       const asset = String(r.asset);
-      const priceIdr = engine.getAssetPriceInIdr(asset);
+      const priceIdr = engine.getAssetPriceInIdrOrNull(asset);
+      const priceUnavailable = priceIdr === null;
 
       return {
         id: String(r.id),
@@ -343,7 +409,8 @@ export function createWalletRouter(
         apy,
         lockDays: Number(r.lock_days),
         accruedReward: totalAccrued,
-        valueIdr: (amount + totalAccrued) * priceIdr,
+        valueIdr: priceIdr !== null ? (amount + totalAccrued) * priceIdr : null,
+        priceUnavailable,
         status,
         startedAt: Number(r.started_at),
         unlocksAt: Number(r.unlocks_at),
@@ -354,14 +421,19 @@ export function createWalletRouter(
   });
 
   router.post('/earn/stake', requireAuth, (req: AuthedRequest, res) => {
-    const { productId, amount } = req.body as { productId?: string; amount?: number };
+    const body = asBodyObject(req.body);
+    const { productId, amount } = body;
+    if (typeof productId !== 'string') {
+      res.status(400).json({ error: 'Invalid simulated Earn product' });
+      return;
+    }
     const product = EARN_PRODUCTS.find((p) => p.id === productId);
     if (!product) {
       res.status(400).json({ error: 'Invalid simulated Earn product' });
       return;
     }
-    const numAmt = Number(amount);
-    if (!Number.isFinite(numAmt) || numAmt < product.minStake) {
+    const numAmt = parsePositiveNumber(amount);
+    if (numAmt === null || numAmt < product.minStake) {
       res.status(400).json({ error: `Minimum simulated stake is ${product.minStake} ${product.asset}` });
       return;
     }

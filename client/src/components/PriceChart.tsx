@@ -17,8 +17,9 @@ import {
   isAlignedToInterval,
   reconcileCandleHistory,
 } from '../lib/candleSeries';
-import { CandleInterval, CandleRecord, OrderBookSnapshot } from '../types';
+import { CandleInterval, CandleRecord, CandleSourceKind, OrderBookSnapshot } from '../types';
 import { formatQuotePrice } from '../lib/format';
+import { getChartEmptyOverlayText } from '../lib/uiLogic';
 
 interface PriceChartProps {
   pairId: string;
@@ -26,7 +27,7 @@ interface PriceChartProps {
   interval: CandleInterval;
   onIntervalChange: (iv: CandleInterval) => void;
   candleSet: TaggedCandleSet | null;
-  candleSource: 'binance' | 'simulated';
+  candleSource: CandleSourceKind;
   liveCandle: TaggedLiveCandle | null;
   orderBook: OrderBookSnapshot | null;
 }
@@ -58,14 +59,15 @@ function computeLastMA(data: CandleRecord[], period: number): { time: UTCTimesta
   };
 }
 
-const DepthChartView: React.FC<{ book: OrderBookSnapshot | null; quoteAsset: 'IDR' | 'USDT' }> = ({
-  book,
-  quoteAsset,
-}) => {
+const DepthChartView: React.FC<{
+  book: OrderBookSnapshot | null;
+  quoteAsset: 'IDR' | 'USDT';
+  candleSource: CandleSourceKind;
+}> = ({ book, quoteAsset, candleSource }) => {
   if (!book || book.bids.length === 0 || book.asks.length === 0) {
     return (
       <div className="h-full flex items-center justify-center text-xs text-slate-500">
-        Loading simulated depth...
+        {candleSource === 'unavailable' ? 'No depth data available (waiting for live feed)' : 'Loading simulated depth...'}
       </div>
     );
   }
@@ -426,6 +428,13 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   }, [liveCandle, pairId, interval, viewMode]);
 
   const isLoading = viewMode === 'candles' && !matchingCandleSet;
+  const chartEmptyState = getChartEmptyOverlayText(
+    candleSource,
+    isLoading,
+    pairId,
+    interval,
+    seriesStats.count
+  );
 
   return (
     <div
@@ -470,6 +479,16 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           {candleSource === 'simulated' && (
             <span className="ml-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-300 text-[10px] font-bold">
               SIMULATED CANDLES
+            </span>
+          )}
+          {candleSource === 'stale' && (
+            <span className="ml-1 px-2 py-0.5 rounded bg-rose-500/15 border border-rose-400/35 text-rose-300 text-[10px] font-bold">
+              STALE CANDLES
+            </span>
+          )}
+          {candleSource === 'unavailable' && (
+            <span className="ml-1 px-2 py-0.5 rounded bg-slate-700/40 border border-slate-600/60 text-slate-300 text-[10px] font-bold">
+              FEED UNAVAILABLE
             </span>
           )}
         </div>
@@ -532,7 +551,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
               )}
             </>
           ) : (
-            <span className="text-slate-500">Loading {interval} candles...</span>
+            <span className="text-slate-500">{chartEmptyState.stripText}</span>
           )}
         </div>
       )}
@@ -542,14 +561,14 @@ export const PriceChart: React.FC<PriceChartProps> = ({
         {viewMode === 'candles' ? (
           <>
             <div ref={containerRef} className="w-full h-full" />
-            {isLoading && (
+            {chartEmptyState.overlayText && (
               <div className="absolute inset-0 flex items-center justify-center bg-[#0C111A]/60 pointer-events-none text-xs text-slate-400">
-                Loading {pairId.toUpperCase()} ({interval})...
+                {chartEmptyState.overlayText}
               </div>
             )}
           </>
         ) : (
-          <DepthChartView book={orderBook} quoteAsset={quoteAsset} />
+          <DepthChartView book={orderBook} quoteAsset={quoteAsset} candleSource={candleSource} />
         )}
       </div>
     </div>

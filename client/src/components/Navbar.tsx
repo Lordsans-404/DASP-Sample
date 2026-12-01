@@ -12,12 +12,14 @@ import {
 } from 'lucide-react';
 import { useExchange } from '../context/ExchangeContext';
 import { formatIdr } from '../lib/format';
+import { getUiFeedState } from '../lib/uiLogic';
 import { StickyDemoStrip } from './DemoBanner';
 
 export const Navbar: React.FC = () => {
   const { user, wallet, wsConnected, feedStatus, marketMap, loginDemo, logout } = useExchange();
   const navigate = useNavigate();
   const btc = marketMap.get('btc_idr');
+  const feedState = getUiFeedState(feedStatus);
 
   const navClass = ({ isActive }: { isActive: boolean }) =>
     `px-3 py-1.5 rounded-lg text-[13px] font-semibold transition-colors flex items-center gap-1.5 ${
@@ -27,9 +29,9 @@ export const Navbar: React.FC = () => {
     }`;
 
   return (
-    <header className="sticky top-0 z-40 bg-[#070A0F]/95 backdrop-blur-md border-b border-slate-800/80">
+    <header data-testid="sticky-header" className="sticky top-0 z-40 bg-[#070A0F]/95 backdrop-blur-md border-b border-slate-800/80">
       <StickyDemoStrip />
-      <div className="max-w-[1680px] mx-auto h-14 px-3 sm:px-5 flex items-center justify-between gap-3">
+      <div className="max-w-[1680px] mx-auto h-11 sm:h-14 px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-3">
         {/* Brand + Primary Nav */}
         <div className="flex items-center gap-5 min-w-0">
           <Link to="/" className="flex items-center gap-2.5 shrink-0 group">
@@ -80,22 +82,33 @@ export const Navbar: React.FC = () => {
         <div className="flex items-center gap-2.5">
           {feedStatus && (
             <div
+              data-testid="navbar-feed-badge"
               title={`Crypto: ${feedStatus.cryptoSource} (${feedStatus.syncedSymbols}/${feedStatus.totalMappedSymbols}) · FX: ${feedStatus.fxSource} (USD/IDR ${feedStatus.usdIdrRate})`}
-              className={`hidden 2xl:flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[10px] font-semibold ${
-                feedStatus.mode === 'live'
+              className={`hidden lg:flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[10px] font-semibold ${
+                feedState === 'live'
                   ? 'bg-[#00A8F3]/10 border-[#00A8F3]/30 text-[#38C6FF]'
+                  : feedState === 'stale'
+                  ? 'bg-rose-500/12 border-rose-400/35 text-rose-300'
                   : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
               }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
-                  feedStatus.mode === 'live' ? 'bg-[#00A8F3]' : 'bg-amber-400'
+                  feedState === 'live' ? 'bg-[#00A8F3]' : feedState === 'stale' ? 'bg-rose-400' : 'bg-amber-400'
                 }`}
               />
-              <span>{feedStatus.mode === 'live' ? 'REF: BINANCE × FX' : 'SIMULATED DATA'}</span>
-              <span className="num text-slate-300">
-                1$ = Rp {feedStatus.usdIdrRate.toLocaleString('id-ID')}
+              <span>
+                {feedState === 'live'
+                  ? 'REF: BINANCE × FX'
+                  : feedState === 'stale'
+                  ? 'FEED STALE / OFFLINE'
+                  : 'SIMULATED DATA'}
               </span>
+              {feedState === 'live' && (
+                <span className="num text-slate-300">
+                  1$ = Rp {feedStatus.usdIdrRate.toLocaleString('id-ID')}
+                </span>
+              )}
             </div>
           )}
 
@@ -109,15 +122,19 @@ export const Navbar: React.FC = () => {
                 title={wsConnected ? 'WebSocket Connected' : 'Reconnecting'}
               />
               <span className="text-[11px] font-semibold text-slate-400">BTC/IDR</span>
-              <span className="num text-[12px] font-semibold text-white">{formatIdr(btc.last)}</span>
-              <span
-                className={`num text-[11px] font-semibold ${
-                  btc.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
-                }`}
-              >
-                {btc.changePercent24h >= 0 ? '+' : ''}
-                {btc.changePercent24h.toFixed(2)}%
+              <span className="num text-[12px] font-semibold text-white">
+                {btc.dataSource === 'unavailable' || btc.last <= 0 ? '—' : formatIdr(btc.last)}
               </span>
+              {btc.dataSource !== 'unavailable' && btc.last > 0 && (
+                <span
+                  className={`num text-[11px] font-semibold ${
+                    btc.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                  }`}
+                >
+                  {btc.changePercent24h >= 0 ? '+' : ''}
+                  {btc.changePercent24h.toFixed(2)}%
+                </span>
+              )}
             </Link>
           )}
 
@@ -185,7 +202,7 @@ export const Navbar: React.FC = () => {
       </div>
 
       {/* Mobile quick nav */}
-      <div className="md:hidden flex items-center gap-1 px-2 py-1.5 bg-[#0C111A] border-b border-slate-800/80 overflow-x-auto">
+      <div className="md:hidden flex items-center gap-1 px-2 py-1 bg-[#0C111A] border-t border-slate-800/70 overflow-x-auto">
         <NavLink to="/markets" className={navClass}>Markets</NavLink>
         <NavLink to="/trade/btc_idr" className={navClass}>Trade</NavLink>
         <NavLink to="/lite" className={navClass}>Lite</NavLink>

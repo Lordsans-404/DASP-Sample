@@ -1,10 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, getStoredToken, setStoredToken } from '../lib/api';
+import { createOrderToastTracker } from '../lib/uiLogic';
 import {
   CandleInterval,
   CandleRecord,
+  CandleSourceKind,
   LiveFeedStatus,
   OrderBookSnapshot,
+  OrderRecord,
   TickerSnapshot,
   TradeRecord,
   UserPublic,
@@ -25,7 +28,23 @@ export interface PairStreamPayload {
   trade?: TradeRecord;
   trades?: TradeRecord[];
   candles?: Record<CandleInterval, CandleRecord>;
-  candleSources?: Record<CandleInterval, 'binance' | 'simulated'>;
+  newBars?: Partial<Record<CandleInterval, CandleRecord[]>>;
+  candleSources?: Record<CandleInterval, CandleSourceKind>;
+}
+
+export interface UserEventPayload {
+  userId?: string;
+  kind: string;
+  message: string;
+  clientOrderId?: string;
+  order?: OrderRecord;
+  alarm?: {
+    id: string;
+    pairId: string;
+    targetPrice: number;
+    direction: string;
+    currentPrice: number;
+  };
 }
 
 interface ExchangeContextValue {
@@ -33,6 +52,7 @@ interface ExchangeContextValue {
   authLoading: boolean;
   token: string | null;
   wsConnected: boolean;
+  wsReconnectSeq: number;
   feedStatus: LiveFeedStatus | null;
   markets: TickerSnapshot[];
   marketMap: Map<string, TickerSnapshot>;
@@ -42,19 +62,20 @@ interface ExchangeContextValue {
   toggleFavorite: (tickerId: string) => void;
   pushToast: (kind: ToastItem['kind'], title: string, detail?: string) => void;
   dismissToast: (id: string) => void;
+  beginLocalOrderRequest: () => string;
   login: (email: string, password: string) => Promise<void>;
   register: (payload: {
     email: string;
     username: string;
     password: string;
     fullName?: string;
-    phone?: string;
   }) => Promise<void>;
   loginDemo: () => Promise<void>;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   refreshWallet: () => Promise<void>;
   subscribePair: (pairId: string, listener: (event: PairStreamPayload) => void) => () => void;
+  subscribeUserEvent: (listener: (event: UserEventPayload) => void) => () => void;
 }
 
 const ExchangeContext = createContext<ExchangeContextValue | null>(null);
@@ -66,6 +87,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [token, setToken] = useState<string | null>(() => getStoredToken());
   const [authLoading, setAuthLoading] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsReconnectSeq, setWsReconnectSeq] = useState(0);
   const [feedStatus, setFeedStatus] = useState<LiveFeedStatus | null>(null);
   const [markets, setMarkets] = useState<TickerSnapshot[]>([]);
   const [wallet, setWallet] = useState<WalletResponse | null>(null);
@@ -80,8 +102,11 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   });
 
   const wsRef = useRef<WebSocket | null>(null);
+  const hasConnectedOnceRef = useRef(false);
   const activePairRef = useRef<string | null>(null);
   const pairListenersRef = useRef<Map<string, Set<(ev: PairStreamPayload) => void>>>(new Map());
+  const userEventListenersRef = useRef<Set<(ev: UserEventPayload) => void>>(new Set());
+  const orderToastTrackerRef = useRef(createOrderToastTracker());
 
   const pushToast = useCallback((kind: ToastItem['kind'], title: string, detail?: string) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -93,6 +118,12 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const beginLocalOrderRequest = useCallback(() => {
+    const clientOrderId = `cid_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    orderToastTrackerRef.current.markLocalOrder(clientOrderId);
+    return clientOrderId;
   }, []);
 
   const toggleFavorite = useCallback((tickerId: string) => {
@@ -166,6 +197,11 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         if (activePairRef.current) {
           ws.send(JSON.stringify({ action: 'subscribe_pair', pair: activePairRef.current }));
         }
+        if (hasConnectedOnceRef.current) {
+          setWsReconnectSeq((n) => n + 1);
+          refreshWallet();
+        }
+        hasConnectedOnceRef.current = true;
       };
 
       ws.onmessage = (ev) => {
@@ -187,10 +223,36 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             if (set) {
               for (const fn of set) fn(payload);
             }
-          } else if (msg.type === 'user_event') {
-            const evData = msg.data as { kind: string; message: string };
-            if (evData.kind === 'order_filled' || evData.kind === 'stop_triggered' || evData.kind === 'alarm_triggered') {
-              pushToast('info', evData.kind === 'alarm_triggered' ? 'Price Alarm Triggered' : 'Order Update', evData.message);
+          } else if (msg.type === 'user_event' && msg.data) {
+            const evData = msg.data as UserEventPayload;
+            for (const fn of userEventListenersRef.current) {
+              fn(evData);
+            }
+            if (evData.kind === 'order_placed' && evData.clientOrderId) {
+              orderToastTrackerRef.current.shouldShowWsOrderToast({
+                orderId: evData.order?.id,
+                clientOrderId: evData.clientOrderId,
+              });
+            } else if (
+              evData.kind === 'order_filled' ||
+              evData.kind === 'order_partial' ||
+              evData.kind === 'stop_triggered' ||
+              evData.kind === 'alarm_triggered'
+            ) {
+              if (
+                evData.kind === 'alarm_triggered' ||
+                evData.kind === 'stop_triggered' ||
+                orderToastTrackerRef.current.shouldShowWsOrderToast({
+                  orderId: evData.order?.id,
+                  clientOrderId: evData.clientOrderId,
+                })
+              ) {
+                pushToast(
+                  'info',
+                  evData.kind === 'alarm_triggered' ? 'Price Alarm Triggered' : 'Order Update',
+                  evData.message
+                );
+              }
               refreshWallet();
             }
           }
@@ -243,7 +305,24 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       wsRef.current.send(JSON.stringify({ action: 'subscribe_pair', pair: norm }));
     }
     return () => {
-      set?.delete(listener);
+      const currentSet = pairListenersRef.current.get(norm);
+      currentSet?.delete(listener);
+      if (currentSet && currentSet.size === 0) {
+        pairListenersRef.current.delete(norm);
+        if (activePairRef.current === norm) {
+          activePairRef.current = null;
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ action: 'unsubscribe_pair', pair: norm }));
+          }
+        }
+      }
+    };
+  }, []);
+
+  const subscribeUserEvent = useCallback((listener: (event: UserEventPayload) => void) => {
+    userEventListenersRef.current.add(listener);
+    return () => {
+      userEventListenersRef.current.delete(listener);
     };
   }, []);
 
@@ -263,7 +342,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const register = useCallback(
-    async (payload: { email: string; username: string; password: string; fullName?: string; phone?: string }) => {
+    async (payload: { email: string; username: string; password: string; fullName?: string }) => {
       const data = await apiRequest<{ token: string; user: UserPublic }>('/api/auth/register', {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -315,6 +394,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         authLoading,
         token,
         wsConnected,
+        wsReconnectSeq,
         feedStatus,
         markets,
         marketMap,
@@ -324,6 +404,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         toggleFavorite,
         pushToast,
         dismissToast,
+        beginLocalOrderRequest,
         login,
         register,
         loginDemo,
@@ -331,6 +412,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         refreshUser,
         refreshWallet,
         subscribePair,
+        subscribeUserEvent,
       }}
     >
       {children}
