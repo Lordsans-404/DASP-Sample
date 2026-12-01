@@ -1,0 +1,271 @@
+import React, { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowDownUp, Activity, ShieldCheck, Zap } from 'lucide-react';
+import { CoinBadge } from '../components/CoinBadge';
+import { useExchange } from '../context/ExchangeContext';
+import { apiRequest } from '../lib/api';
+import { formatCrypto, formatIdr } from '../lib/format';
+
+export const LitePage: React.FC = () => {
+  const { markets, user, wallet, loginDemo, pushToast, refreshWallet } = useExchange();
+  const idrMarkets = useMemo(() => markets.filter((m) => m.quoteAsset === 'IDR'), [markets]);
+
+  const [side, setSide] = useState<'buy' | 'sell'>('buy');
+  const [selectedPair, setSelectedPair] = useState<string>('btc_idr');
+  const [inputValue, setInputValue] = useState<string>('1000000');
+  const [submitting, setSubmitting] = useState(false);
+
+  const market = useMemo(
+    () => idrMarkets.find((m) => m.tickerId === selectedPair) ?? idrMarkets[0],
+    [idrMarkets, selectedPair]
+  );
+
+  const idrAvail = wallet?.assets.find((a) => a.asset === 'IDR')?.available ?? 0;
+  const coinAvail = market ? wallet?.assets.find((a) => a.asset === market.baseAsset)?.available ?? 0 : 0;
+
+  const numInput = Number(inputValue) || 0;
+  const execRate = market ? (side === 'buy' ? market.sell : market.buy) : 0;
+  const feeRate = 0.0025;
+
+  const estReceive = useMemo(() => {
+    if (!market || execRate <= 0 || numInput <= 0) return 0;
+    if (side === 'buy') {
+      return (numInput / execRate) * (1 - feeRate);
+    }
+    return numInput * execRate * (1 - feeRate);
+  }, [market, execRate, numInput, side]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!market) return;
+    if (!user) {
+      await loginDemo();
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const payload =
+        side === 'buy'
+          ? { pair: market.tickerId, side: 'buy', type: 'market', quoteAmount: numInput }
+          : { pair: market.tickerId, side: 'sell', type: 'market', amount: numInput };
+
+      const res = await apiRequest<{ order: { amount: number; price: number; quoteSpent: number } }>('/api/orders', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+
+      pushToast(
+        'success',
+        side === 'buy' ? `Bought ${market.baseAsset}` : `Sold ${market.baseAsset}`,
+        `${formatCrypto(res.order.amount, 6)} ${market.baseAsset} @ ${formatIdr(res.order.price)}`
+      );
+      await refreshWallet();
+    } catch (err) {
+      pushToast('error', 'Instant Order Failed', err instanceof Error ? err.message : 'Failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (!market) return null;
+
+  return (
+    <div className="max-w-3xl mx-auto px-4 py-10 space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#00A8F3] uppercase tracking-wider mb-1">
+            <Zap className="w-3.5 h-3.5" /> Indoraxx Lite
+          </div>
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-white">
+            Instant Rupiah Buy &amp; Sell
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-400 mt-1">
+            Zero order-book complexity. Convert IDR to any digital asset at live market depth.
+          </p>
+        </div>
+        <Link
+          to={`/trade/${market.tickerId}`}
+          className="px-3.5 py-2 rounded-xl bg-[#0C111A] hover:bg-[#121926] border border-slate-800 text-xs font-bold text-slate-200 flex items-center gap-1.5"
+        >
+          <Activity className="w-3.5 h-3.5 text-[#00A8F3]" /> Open Pro Chart
+        </Link>
+      </div>
+
+      <form
+        onSubmit={handleSubmit}
+        className="bg-[#0C111A] border border-slate-800 rounded-2xl p-5 sm:p-7 space-y-5 shadow-2xl"
+      >
+        {/* Mode Toggle */}
+        <div className="grid grid-cols-2 p-1 bg-[#070A0F] rounded-xl border border-slate-800 gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              setSide('buy');
+              setInputValue('1000000');
+            }}
+            className={`py-2.5 rounded-lg font-display font-bold text-sm transition-all cursor-pointer ${
+              side === 'buy' ? 'bg-[#0ECB81] text-slate-950' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Buy Crypto with IDR
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSide('sell');
+              setInputValue(coinAvail > 0 ? String(Number((coinAvail * 0.25).toFixed(6))) : '0.005');
+            }}
+            className={`py-2.5 rounded-lg font-display font-bold text-sm transition-all cursor-pointer ${
+              side === 'sell' ? 'bg-[#F6465D] text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Sell Crypto to IDR
+          </button>
+        </div>
+
+        {/* Asset Selector Grid (Quick top coins + dropdown for all 50+) */}
+        <div>
+          <label className="block text-[11px] uppercase tracking-wider text-slate-500 font-bold mb-2">
+            Select Digital Asset
+          </label>
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 mb-2.5">
+            {idrMarkets.slice(0, 6).map((m) => (
+              <button
+                key={m.tickerId}
+                type="button"
+                onClick={() => setSelectedPair(m.tickerId)}
+                className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                  selectedPair === m.tickerId
+                    ? 'bg-[#00A8F3]/14 border-[#00A8F3]/50 text-white'
+                    : 'bg-[#070A0F] border-slate-800 text-slate-400 hover:border-slate-700'
+                }`}
+              >
+                <div className="flex items-center gap-1.5">
+                  <CoinBadge symbol={m.baseAsset} color={m.accentColor} size="xs" />
+                  <span className="font-display font-bold text-xs">{m.baseAsset}</span>
+                </div>
+                <div
+                  className={`num text-[10px] mt-1 font-semibold ${
+                    m.changePercent24h >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
+                  }`}
+                >
+                  {m.changePercent24h >= 0 ? '+' : ''}
+                  {m.changePercent24h.toFixed(2)}%
+                </div>
+              </button>
+            ))}
+          </div>
+          <select
+            value={selectedPair}
+            onChange={(e) => setSelectedPair(e.target.value)}
+            className="w-full bg-[#070A0F] border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-white outline-none focus:border-[#00A8F3]"
+          >
+            {idrMarkets.map((m) => (
+              <option key={m.tickerId} value={m.tickerId}>
+                {m.baseAsset}/IDR — {m.name} ({formatIdr(m.last)})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Input Box */}
+        <div className="bg-[#070A0F] border border-slate-800 rounded-xl p-4">
+          <div className="flex justify-between text-xs text-slate-400 mb-2">
+            <span>{side === 'buy' ? 'Spend Amount (IDR)' : `Sell Amount (${market.baseAsset})`}</span>
+            <span className="num">
+              Available:{' '}
+              <strong className="text-slate-200">
+                {side === 'buy' ? formatIdr(idrAvail) : `${formatCrypto(coinAvail, 6)} ${market.baseAsset}`}
+              </strong>
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="number"
+              step="any"
+              required
+              value={inputValue}
+              onChange={(e) => setInputValue(e.target.value)}
+              className="w-full bg-transparent num text-2xl font-bold text-white outline-none"
+            />
+            <span className="px-3 py-1 rounded-lg bg-[#121926] text-xs font-bold text-white">
+              {side === 'buy' ? 'IDR' : market.baseAsset}
+            </span>
+          </div>
+
+          {side === 'buy' ? (
+            <div className="flex flex-wrap gap-2 mt-3">
+              {[100_000, 500_000, 1_000_000, 5_000_000, 25_000_000].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setInputValue(String(v))}
+                  className="px-2.5 py-1 rounded-lg bg-[#0C111A] hover:bg-[#121926] border border-slate-800 text-xs num text-slate-300 cursor-pointer"
+                >
+                  {formatIdr(v, { compact: true })}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex gap-2 mt-3">
+              {[25, 50, 75, 100].map((pct) => (
+                <button
+                  key={pct}
+                  type="button"
+                  onClick={() => setInputValue(String(Number(((coinAvail * pct) / 100).toFixed(6))))}
+                  className="px-3 py-1 rounded-lg bg-[#0C111A] hover:bg-[#121926] border border-slate-800 text-xs num text-slate-300 cursor-pointer"
+                >
+                  {pct}%
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Arrow Divider */}
+        <div className="flex justify-center -my-2">
+          <div className="w-8 h-8 rounded-full bg-[#121926] border border-slate-700 flex items-center justify-center text-[#00A8F3]">
+            <ArrowDownUp className="w-4 h-4" />
+          </div>
+        </div>
+
+        {/* Output Preview */}
+        <div className="bg-[#070A0F] border border-slate-800 rounded-xl p-4">
+          <div className="flex justify-between text-xs text-slate-400 mb-1">
+            <span>Estimated Receive</span>
+            <span className="num">
+              1 {market.baseAsset} ≈ {formatIdr(execRate)}
+            </span>
+          </div>
+          <div className="num text-2xl font-bold text-[#0ECB81]">
+            {side === 'buy' ? `${formatCrypto(estReceive, 6)} ${market.baseAsset}` : formatIdr(estReceive)}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-slate-500 mt-2 pt-2 border-t border-slate-800/70">
+            <span className="flex items-center gap-1">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#00A8F3]" /> Taker Fee + Tax: 0.25% included
+            </span>
+            <span>Instant Spot Settlement</span>
+          </div>
+        </div>
+
+        <button
+          type="submit"
+          disabled={submitting || numInput <= 0}
+          className={`w-full py-3.5 rounded-xl font-display font-bold text-sm transition-all cursor-pointer disabled:opacity-50 ${
+            side === 'buy'
+              ? 'bg-[#0ECB81] hover:bg-[#10DF8E] text-slate-950'
+              : 'bg-[#F6465D] hover:bg-[#FF556C] text-white'
+          }`}
+        >
+          {submitting
+            ? 'Settling Trade...'
+            : !user
+            ? '1-Click Demo Login & Continue'
+            : side === 'buy'
+            ? `Instant Buy ${market.baseAsset}`
+            : `Instant Sell ${market.baseAsset} for IDR`}
+        </button>
+      </form>
+    </div>
+  );
+};

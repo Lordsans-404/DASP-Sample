@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Space Grotesk", sans-serif;
+  --font-sans: "Plus Jakarta Sans", sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+
+  --color-canvas: #070a0f;
+  --color-surface: #0c111a;
+  --color-elevated: #121926;
+  --color-border-hairline: rgba(148, 163, 184, 0.13);
+  --color-brand: #00a8f3;
+  --color-brand-bright: #38c6ff;
+  --color-bull: #0ecb81;
+  --color-bear: #f6465d;
+  --color-warn: #f59e0b;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: #e6ecf5;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom slim dark scrollbars for dense trading panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #070a0f;
+}
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #334155;
+}
+
+@keyframes flashBull {
+  0% { background-color: rgba(14, 203, 129, 0.28); }
+  100% { background-color: transparent; }
+}
+
+@keyframes flashBear {
+  0% { background-color: rgba(246, 70, 93, 0.28); }
+  100% { background-color: transparent; }
+}
+
+.flash-bull {
+  animation: flashBull 0.45s ease-out;
+}
+.flash-bear {
+  animation: flashBear 0.45s ease-out;
+}
+
+.grid-bg {
+  background-image:
+    radial-gradient(ellipse 75% 50% at 50% -15%, rgba(0, 168, 243, 0.16), transparent 70%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.04) 1px, transparent 1px);
+  background-size: 100% 100%, 48px 48px, 48px 48px;
+}
