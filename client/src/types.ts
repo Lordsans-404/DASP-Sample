@@ -180,3 +180,17 @@ export interface ApiKeyItem {
   permissions: string[];
   createdAt: number;
 }
+
+export interface LiveFeedStatus {
+  enabled: boolean;
+  mode: 'live' | 'fallback' | 'disabled';
+  cryptoSource: string;
+  fxSource: string;
+  usdIdrRate: number;
+  fxDate: string | null;
+  syncedSymbols: number;
+  totalMappedSymbols: number;
+  lastTickerSyncAt: number | null;
+  lastFxSyncAt: number | null;
+  lastError: string | null;
+}

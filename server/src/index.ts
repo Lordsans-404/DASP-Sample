@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import { initDatabase } from './db.js';
+import { LiveMarketFeed } from './engine/marketFeed.js';
 import { MatchingEngine } from './engine/matchingEngine.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { createAuthRouter } from './routes/auth.js';
@@ -17,7 +18,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 4000);
 
 const db = initDatabase();
-const engine = new MatchingEngine(db);
+const liveFeed = new LiveMarketFeed(process.env.INDORAXX_LIVE_FEED !== 'false');
+const engine = new MatchingEngine(db, liveFeed);
 const { optionalAuth, requireAuth } = createAuthMiddleware(db);
 
 const app = express();
@@ -48,10 +50,14 @@ if (fs.existsSync(clientDist)) {
 const server = http.createServer(app);
 attachWebSocketServer(server, engine, db);
 
-engine.start(1200);
+engine.start(1500);
+void liveFeed.start((tickers, usdIdr) => {
+  engine.applyLiveTickerBatch(tickers, usdIdr);
+});
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[INDORAXX] API + WebSocket Exchange listening on http://localhost:${PORT}`);
+  console.log(`[INDORAXX] Live Market Feed: ${liveFeed.getStatus().enabled ? 'ENABLED (data-api.binance.vision + frankfurter.dev ECB FX)' : 'DISABLED (local simulator)'}`);
 });
 
 function shutdown() {

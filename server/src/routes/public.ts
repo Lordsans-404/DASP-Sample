@@ -20,7 +20,12 @@ export function createPublicRouter(engine: MatchingEngine): Router {
       pairsCount: MARKETS.length,
       serverTime: Math.floor(Date.now() / 1000),
       fees: { maker: MAKER_FEE_RATE, taker: TAKER_FEE_RATE },
+      feed: engine.getFeedStatus(),
     });
+  });
+
+  router.get('/feed/status', (_req, res) => {
+    res.json(engine.getFeedStatus());
   });
 
   // Indodax-compatible GET /api/pairs
@@ -112,9 +117,9 @@ export function createPublicRouter(engine: MatchingEngine): Router {
   });
 
   // Indodax-compatible GET /api/:pair/depth
-  router.get('/:pair/depth', (req: AuthedRequest, res) => {
+  router.get('/:pair/depth', async (req: AuthedRequest, res) => {
     const depth = Math.min(50, Math.max(5, Number(req.query.limit) || 18));
-    const book = engine.getOrderBook(String(req.params.pair), depth, req.user?.id);
+    const book = await engine.ensureLiveDepth(String(req.params.pair), depth, req.user?.id);
     if (!book) {
       res.status(404).json({ error: 'Trading pair not found' });
       return;
@@ -127,14 +132,14 @@ export function createPublicRouter(engine: MatchingEngine): Router {
   });
 
   // Indodax-compatible GET /api/:pair/trades
-  router.get('/:pair/trades', (req, res) => {
-    const market = resolveMarket(req.params.pair);
+  router.get('/:pair/trades', async (req, res) => {
+    const market = resolveMarket(String(req.params.pair));
     if (!market) {
       res.status(404).json({ error: 'Trading pair not found' });
       return;
     }
     const limit = Math.min(100, Math.max(5, Number(req.query.limit) || 40));
-    const trades = engine.getRecentTrades(market.tickerId, limit);
+    const trades = await engine.ensureLiveTrades(market.tickerId, limit);
     res.json({
       pairId: market.tickerId,
       trades,
@@ -142,15 +147,15 @@ export function createPublicRouter(engine: MatchingEngine): Router {
   });
 
   // OHLCV Candles for TradingView Lightweight Charts v5
-  router.get('/:pair/candles', (req, res) => {
-    const market = resolveMarket(req.params.pair);
+  router.get('/:pair/candles', async (req, res) => {
+    const market = resolveMarket(String(req.params.pair));
     if (!market) {
       res.status(404).json({ error: 'Trading pair not found' });
       return;
     }
-    const interval = (String(req.query.interval || '15m') as CandleInterval);
+    const interval = String(req.query.interval || '15m') as CandleInterval;
     const limit = Math.min(300, Math.max(20, Number(req.query.limit) || 180));
-    const candles = engine.getCandles(market.tickerId, interval, limit);
+    const candles = await engine.ensureLiveCandles(market.tickerId, interval, limit);
     res.json({
       pairId: market.tickerId,
       interval,

@@ -29,8 +29,9 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
     };
     clients.add(meta);
 
-    // Send initial market summaries immediately
+    // Send initial market summaries & feed status immediately
     sendSafe(ws, { type: 'summaries', data: engine.getAllTickers() });
+    sendSafe(ws, { type: 'feed_status', data: engine.getFeedStatus() });
 
     ws.on('message', (raw) => {
       try {
@@ -44,15 +45,26 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
         if (msg.action === 'subscribe_pair' && msg.pair) {
           const ticker = engine.getTicker(msg.pair);
           if (ticker) {
+            if (meta.subscribedPair && meta.subscribedPair !== ticker.tickerId) {
+              engine.untrackActivePair(meta.subscribedPair);
+            }
+            if (meta.subscribedPair !== ticker.tickerId) {
+              engine.trackActivePair(ticker.tickerId);
+            }
             meta.subscribedPair = ticker.tickerId;
-            sendSafe(ws, {
-              type: 'pair_snapshot',
-              data: {
-                pairId: ticker.tickerId,
-                ticker,
-                book: engine.getOrderBook(ticker.tickerId, 18, meta.userId ?? undefined),
-                trades: engine.getRecentTrades(ticker.tickerId, 40),
-              },
+            void Promise.all([
+              engine.ensureLiveDepth(ticker.tickerId, 18, meta.userId ?? undefined),
+              engine.ensureLiveTrades(ticker.tickerId, 40),
+            ]).then(([book, trades]) => {
+              sendSafe(ws, {
+                type: 'pair_snapshot',
+                data: {
+                  pairId: ticker.tickerId,
+                  ticker: engine.getTicker(ticker.tickerId) ?? ticker,
+                  book,
+                  trades,
+                },
+              });
             });
           }
         } else if (msg.action === 'auth' && msg.token) {
@@ -70,8 +82,17 @@ export function attachWebSocketServer(server: HttpServer, engine: MatchingEngine
     });
 
     ws.on('close', () => {
+      if (meta.subscribedPair) {
+        engine.untrackActivePair(meta.subscribedPair);
+      }
       clients.delete(meta);
     });
+  });
+
+  engine.on('feed_status', (status) => {
+    for (const c of clients) {
+      sendSafe(c.ws, { type: 'feed_status', data: status });
+    }
   });
 
   engine.on('summaries', (tickers) => {

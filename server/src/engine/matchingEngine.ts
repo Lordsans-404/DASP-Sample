@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { MARKETS, MARKET_BY_TICKER, resolveMarket } from '../data/markets.js';
 import { creditWallet, ensureWalletRow, runInTransaction } from '../db.js';
+import { LiveDepthData, LiveFeedStatus, LiveMarketFeed, LiveTickerData } from './marketFeed.js';
 import {
   CandleInterval,
   CandleRecord,
@@ -48,6 +49,7 @@ interface PairState {
   recentTrades: TradeRecord[];
   candles: Record<CandleInterval, CandleRecord[]>;
   sparkline: number[];
+  liveSyncedAt: number | null;
 }
 
 export interface PlaceOrderInput {
@@ -106,12 +108,51 @@ export class MatchingEngine extends EventEmitter {
   private db: DatabaseSync;
   private pairs = new Map<string, PairState>();
   private tickTimer: NodeJS.Timeout | null = null;
+  private activeDepthTimer: NodeJS.Timeout | null = null;
+  private activePairs = new Map<string, number>();
+  private feed: LiveMarketFeed | null = null;
   private tickCount = 0;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, feed?: LiveMarketFeed) {
     super();
     this.db = db;
+    this.feed = feed ?? null;
     this.initializeMarkets();
+  }
+
+  public getFeed(): LiveMarketFeed | null {
+    return this.feed;
+  }
+
+  public getFeedStatus(): LiveFeedStatus {
+    if (!this.feed) {
+      return {
+        enabled: false,
+        mode: 'disabled',
+        cryptoSource: 'local-simulator',
+        fxSource: 'static',
+        usdIdrRate: 16050,
+        fxDate: null,
+        syncedSymbols: 0,
+        totalMappedSymbols: 0,
+        lastTickerSyncAt: null,
+        lastFxSyncAt: null,
+        lastError: null,
+      };
+    }
+    return this.feed.getStatus();
+  }
+
+  public trackActivePair(pairId: string): void {
+    const norm = pairId.toLowerCase();
+    this.activePairs.set(norm, (this.activePairs.get(norm) ?? 0) + 1);
+  }
+
+  public untrackActivePair(pairId: string): void {
+    const norm = pairId.toLowerCase();
+    const next = (this.activePairs.get(norm) ?? 1) - 1;
+    if (next <= 0) this.activePairs.delete(norm);
+    else this.activePairs.set(norm, next);
   }
 
   private initializeMarkets(): void {
@@ -187,6 +228,7 @@ export class MatchingEngine extends EventEmitter {
         recentTrades,
         candles,
         sparkline,
+        liveSyncedAt: null,
       };
       this.rebuildMMLiquidity(state, rand);
       this.pairs.set(config.tickerId, state);
@@ -278,15 +320,210 @@ export class MatchingEngine extends EventEmitter {
     state.mmAsks = asks;
   }
 
-  public start(intervalMs = 1200): void {
-    if (this.tickTimer) return;
-    this.tickTimer = setInterval(() => this.runSimulationTick(), intervalMs);
+  public start(intervalMs = 1500): void {
+    if (!this.tickTimer) {
+      this.tickTimer = setInterval(() => this.runSimulationTick(), intervalMs);
+    }
+    if (this.feed && !this.activeDepthTimer) {
+      this.activeDepthTimer = setInterval(() => {
+        void this.pollActivePairsLiveDepth();
+      }, 2200);
+    }
   }
 
   public stop(): void {
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
+    }
+    if (this.activeDepthTimer) {
+      clearInterval(this.activeDepthTimer);
+      this.activeDepthTimer = null;
+    }
+    this.feed?.stop();
+  }
+
+  public applyLiveTickerBatch(tickers: LiveTickerData[], usdIdr: number): void {
+    const now = Date.now();
+    const byBase = new Map<string, LiveTickerData>();
+    for (const t of tickers) byBase.set(t.baseAsset, t);
+
+    for (const state of this.pairs.values()) {
+      const { config } = state;
+
+      // Live USDT/IDR derived directly from Frankfurter ECB USD/IDR FX rate
+      if (config.tickerId === 'usdt_idr') {
+        const fxPrice = snapToTick(usdIdr, config);
+        if (state.liveSyncedAt === null) {
+          state.open24h = fxPrice;
+          state.high24h = fxPrice;
+          state.low24h = fxPrice;
+          state.sparkline = Array(24).fill(fxPrice);
+        }
+        state.lastPrice = fxPrice;
+        if (fxPrice > state.high24h) state.high24h = fxPrice;
+        if (fxPrice < state.low24h) state.low24h = fxPrice;
+        state.liveSyncedAt = now;
+        this.rebuildMMLiquidity(state);
+        this.recordCandleTick(state, fxPrice, 0, now);
+        this.processStopAndRestingOrders(state, now);
+        this.processPriceAlarms(state, now);
+        continue;
+      }
+
+      const live = byBase.get(config.baseAsset);
+      if (!live) continue;
+
+      const mult = config.quoteAsset === 'IDR' ? usdIdr : 1;
+      const lastPrice = snapToTick(live.lastUsd * mult, config);
+      const open24h = snapToTick(live.openUsd * mult, config);
+      const high24h = snapToTick(live.highUsd * mult, config);
+      const low24h = snapToTick(live.lowUsd * mult, config);
+
+      const firstSync = state.liveSyncedAt === null;
+      const prevPrice = state.lastPrice;
+      state.lastPrice = lastPrice;
+      state.open24h = open24h;
+      state.high24h = Math.max(high24h, lastPrice);
+      state.low24h = Math.min(low24h, lastPrice);
+      state.volBase24h = roundTo(live.volBase, config.amountDecimals);
+      state.volQuote24h = roundTo(live.volQuoteUsd * mult, config.quoteAsset === 'IDR' ? 0 : 2);
+      state.liveSyncedAt = now;
+
+      if (firstSync) {
+        // Re-anchor sparkline cleanly around live 24h open->last trajectory until 1h klines load
+        const pts: number[] = [];
+        for (let i = 0; i < 24; i++) {
+          const frac = i / 23;
+          const interp = open24h + (lastPrice - open24h) * frac;
+          pts.push(snapToTick(interp, config));
+        }
+        state.sparkline = pts;
+        this.rebuildMMLiquidity(state);
+      } else if (this.activePairs.has(config.tickerId) === false) {
+        // Non-active pairs still keep book anchored tightly to real live mid price
+        this.rebuildMMLiquidity(state);
+      }
+
+      const deltaVol = prevPrice !== lastPrice ? Math.max(config.stepSize, this.randomTradeSize(config) * 0.25) : 0;
+      this.recordCandleTick(state, lastPrice, deltaVol, now);
+
+      // Process real-world price crossing user Stop-Limit / Limit orders & Price Alarms
+      this.processStopAndRestingOrders(state, now);
+      this.processPriceAlarms(state, now);
+
+      if (this.activePairs.has(config.tickerId)) {
+        this.emit('pair_tick', {
+          pairId: config.tickerId,
+          ticker: this.buildTickerSnapshot(state),
+          book: this.getOrderBook(config.tickerId),
+          candles: Object.fromEntries(
+            ALL_INTERVALS.map((iv) => [iv, state.candles[iv][state.candles[iv].length - 1]])
+          ),
+        });
+      }
+    }
+
+    this.emit('summaries', this.getAllTickers());
+    this.emit('feed_status', this.getFeedStatus());
+  }
+
+  public applyLiveDepth(pairParam: string, depth: LiveDepthData): void {
+    const config = resolveMarket(pairParam);
+    if (!config) return;
+    const state = this.pairs.get(config.tickerId);
+    if (!state) return;
+    state.mmBids = depth.bids;
+    state.mmAsks = depth.asks;
+  }
+
+  public applyLiveCandles(pairParam: string, interval: CandleInterval, candles: CandleRecord[]): void {
+    const config = resolveMarket(pairParam);
+    if (!config || candles.length === 0) return;
+    const state = this.pairs.get(config.tickerId);
+    if (!state) return;
+    state.candles[interval] = candles;
+    if (interval === '1h') {
+      state.sparkline = candles.slice(-24).map((c) => c.close);
+    }
+  }
+
+  public applyLiveTrades(pairParam: string, liveTrades: TradeRecord[]): void {
+    const config = resolveMarket(pairParam);
+    if (!config || liveTrades.length === 0) return;
+    const state = this.pairs.get(config.tickerId);
+    if (!state) return;
+    // Keep local user fills + real live prints, deduplicated and sorted newest first
+    const userTrades = state.recentTrades.filter((t) => t.buyerUserId !== null || t.sellerUserId !== null);
+    const seen = new Set<string>();
+    const merged: TradeRecord[] = [];
+    for (const tr of [...userTrades, ...liveTrades]) {
+      if (seen.has(tr.id)) continue;
+      seen.add(tr.id);
+      merged.push(tr);
+    }
+    merged.sort((a, b) => b.createdAt - a.createdAt);
+    state.recentTrades = merged.slice(0, 80);
+  }
+
+  public async ensureLiveCandles(pairParam: string, interval: CandleInterval, limit = 180): Promise<CandleRecord[]> {
+    const config = resolveMarket(pairParam);
+    if (!config) return [];
+    if (this.feed) {
+      const live = await this.feed.fetchCandles(config.tickerId, interval, limit);
+      if (live && live.length > 0) {
+        this.applyLiveCandles(config.tickerId, interval, live);
+        return live.slice(-limit);
+      }
+    }
+    return this.getCandles(config.tickerId, interval, limit);
+  }
+
+  public async ensureLiveDepth(pairParam: string, depth = 18, userId?: string): Promise<OrderBookSnapshot | null> {
+    const config = resolveMarket(pairParam);
+    if (!config) return null;
+    if (this.feed) {
+      const live = await this.feed.fetchDepth(config.tickerId, Math.max(depth, 20));
+      if (live) {
+        this.applyLiveDepth(config.tickerId, live);
+      }
+    }
+    return this.getOrderBook(config.tickerId, depth, userId);
+  }
+
+  public async ensureLiveTrades(pairParam: string, limit = 40): Promise<TradeRecord[]> {
+    const config = resolveMarket(pairParam);
+    if (!config) return [];
+    if (this.feed) {
+      const live = await this.feed.fetchRecentTrades(config.tickerId, Math.min(50, limit));
+      if (live) {
+        this.applyLiveTrades(config.tickerId, live);
+      }
+    }
+    return this.getRecentTrades(config.tickerId, limit);
+  }
+
+  private async pollActivePairsLiveDepth(): Promise<void> {
+    if (!this.feed || this.activePairs.size === 0) return;
+    for (const pairId of this.activePairs.keys()) {
+      const [depth, trades] = await Promise.all([
+        this.feed.fetchDepth(pairId, 20),
+        this.feed.fetchRecentTrades(pairId, 25),
+      ]);
+      const state = this.pairs.get(pairId);
+      if (!state) continue;
+      if (depth) {
+        this.applyLiveDepth(pairId, depth);
+        this.emit('depth', { pairId, book: this.getOrderBook(pairId) });
+      }
+      if (trades && trades.length > 0) {
+        const prevTopId = state.recentTrades[0]?.id;
+        this.applyLiveTrades(pairId, trades);
+        const fresh = prevTopId ? trades.filter((t) => t.id !== prevTopId).slice(0, 5) : trades.slice(0, 5);
+        if (fresh.length > 0) {
+          this.emit('trades', { pairId, trades: fresh });
+        }
+      }
     }
   }
 
@@ -1118,6 +1355,10 @@ export class MatchingEngine extends EventEmitter {
 
     for (const state of this.pairs.values()) {
       const { config } = state;
+      // Never overwrite freshly live-synced pairs with random walk simulation
+      if (state.liveSyncedAt !== null && now - state.liveSyncedAt < 30_000) {
+        continue;
+      }
       // Featured pairs update every tick; long-tail pairs update ~45% of ticks
       if (!config.featured && Math.random() > 0.45) continue;
 

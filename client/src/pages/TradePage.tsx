@@ -27,6 +27,7 @@ export const TradePage: React.FC = () => {
     user,
     markets,
     marketMap,
+    feedStatus,
     favorites,
     toggleFavorite,
     wallet,
@@ -324,8 +325,23 @@ export const TradePage: React.FC = () => {
           </div>
         </div>
 
-        {/* Right Utilities: Alarm + Lite Mode Switch */}
+        {/* Right Utilities: Feed Badge + Alarm + Lite Mode Switch */}
         <div className="flex items-center gap-2">
+          {feedStatus && (
+            <span
+              title={`${feedStatus.cryptoSource} + ${feedStatus.fxSource}`}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-semibold ${
+                feedStatus.mode === 'live'
+                  ? 'bg-[#0ECB81]/10 border-[#0ECB81]/30 text-[#0ECB81]'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+              }`}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${feedStatus.mode === 'live' ? 'bg-[#0ECB81]' : 'bg-amber-400'}`} />
+              {feedStatus.mode === 'live'
+                ? `Binance Vision · Rp ${feedStatus.usdIdrRate.toLocaleString('id-ID')}/$`
+                : 'Local Fallback'}
+            </span>
+          )}
           {user && (
             <button
               onClick={() => {

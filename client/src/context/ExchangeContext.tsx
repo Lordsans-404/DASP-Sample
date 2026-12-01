@@ -3,6 +3,7 @@ import { apiRequest, getStoredToken, setStoredToken } from '../lib/api';
 import {
   CandleInterval,
   CandleRecord,
+  LiveFeedStatus,
   OrderBookSnapshot,
   TickerSnapshot,
   TradeRecord,
@@ -31,6 +32,7 @@ interface ExchangeContextValue {
   authLoading: boolean;
   token: string | null;
   wsConnected: boolean;
+  feedStatus: LiveFeedStatus | null;
   markets: TickerSnapshot[];
   marketMap: Map<string, TickerSnapshot>;
   favorites: Set<string>;
@@ -63,6 +65,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [token, setToken] = useState<string | null>(() => getStoredToken());
   const [authLoading, setAuthLoading] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
+  const [feedStatus, setFeedStatus] = useState<LiveFeedStatus | null>(null);
   const [markets, setMarkets] = useState<TickerSnapshot[]>([]);
   const [wallet, setWallet] = useState<WalletResponse | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -131,10 +134,13 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, [refreshWallet]);
 
-  // Initial markets + auth check
+  // Initial markets + feed status + auth check
   useEffect(() => {
     apiRequest<{ markets: TickerSnapshot[] }>('/api/summaries')
       .then((res) => setMarkets(res.markets))
+      .catch(() => {});
+    apiRequest<LiveFeedStatus>('/api/feed/status')
+      .then((res) => setFeedStatus(res))
       .catch(() => {});
     refreshUser();
   }, [refreshUser]);
@@ -166,6 +172,8 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const msg = JSON.parse(ev.data) as { type: string; data: unknown };
           if (msg.type === 'summaries' && Array.isArray(msg.data)) {
             setMarkets(msg.data as TickerSnapshot[]);
+          } else if (msg.type === 'feed_status' && msg.data) {
+            setFeedStatus(msg.data as LiveFeedStatus);
           } else if (
             msg.type === 'pair_snapshot' ||
             msg.type === 'pair_tick' ||
@@ -295,6 +303,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         authLoading,
         token,
         wsConnected,
+        feedStatus,
         markets,
         marketMap,
         favorites,

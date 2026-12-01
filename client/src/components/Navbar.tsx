@@ -14,7 +14,7 @@ import { useExchange } from '../context/ExchangeContext';
 import { formatIdr } from '../lib/format';
 
 export const Navbar: React.FC = () => {
-  const { user, wallet, wsConnected, marketMap, loginDemo, logout } = useExchange();
+  const { user, wallet, wsConnected, feedStatus, marketMap, loginDemo, logout } = useExchange();
   const navigate = useNavigate();
   const btc = marketMap.get('btc_idr');
 
@@ -69,8 +69,29 @@ export const Navbar: React.FC = () => {
           </nav>
         </div>
 
-        {/* Right: Live BTC Ticker + User / Auth */}
+        {/* Right: Live Feed Status + BTC Ticker + User / Auth */}
         <div className="flex items-center gap-2.5">
+          {feedStatus && (
+            <div
+              title={`Crypto: ${feedStatus.cryptoSource} (${feedStatus.syncedSymbols}/${feedStatus.totalMappedSymbols}) · FX: ${feedStatus.fxSource} (USD/IDR ${feedStatus.usdIdrRate})`}
+              className={`hidden 2xl:flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[10px] font-semibold ${
+                feedStatus.mode === 'live'
+                  ? 'bg-[#0ECB81]/10 border-[#0ECB81]/30 text-[#0ECB81]'
+                  : 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  feedStatus.mode === 'live' ? 'bg-[#0ECB81] animate-pulse' : 'bg-amber-400'
+                }`}
+              />
+              <span>{feedStatus.mode === 'live' ? 'LIVE FEED' : 'FALLBACK SIM'}</span>
+              <span className="num text-slate-300">
+                1$ = Rp {feedStatus.usdIdrRate.toLocaleString('id-ID')}
+              </span>
+            </div>
+          )}
+
           {btc && (
             <Link
               to="/trade/btc_idr"
