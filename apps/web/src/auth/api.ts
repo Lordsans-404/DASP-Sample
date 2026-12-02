@@ -22,6 +22,18 @@ export interface AuthenticatedAccount {
   profile: SynchronizedProfile | null;
 }
 
+export interface OnchainBalances {
+  walletAddress: string;
+  network: string;
+  chainId: number;
+  usdcContractAddress: string;
+  usdcAtomic: string;
+  usdcFormatted: string;
+  ethWei: string;
+  ethFormatted: string;
+  blockNumber: string;
+}
+
 async function authenticatedRequest<T>(
   path: string,
   init?: RequestInit
@@ -77,4 +89,13 @@ export async function synchronizeAuthenticatedAccount(
   });
 
   return body.account;
+}
+
+export async function fetchOnchainBalances():
+Promise<OnchainBalances> {
+  const body = await authenticatedRequest<{
+    balances: OnchainBalances;
+  }>('/api/wallet/onchain');
+
+  return body.balances;
 }

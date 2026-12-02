@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { INDORAXX_CONFIG } from '@indoraxx/shared';
 import { verifyDynamicAccessToken } from './auth/dynamic.js';
+import { readOnchainBalances } from './blockchain/client.js';
 import {
   getAccountWallet,
   synchronizeAccount
@@ -36,16 +37,22 @@ app.use(
 );
 
 app.get('/api/health', async (context) => {
-  const databaseResult = await database.query<{
-    current_database: string;
-  }>('SELECT current_database()');
+  const [databaseResult, blockNumber] = await Promise.all([
+    database.query<{ current_database: string }>(
+      'SELECT current_database()'
+    ),
+    import('./blockchain/client.js').then(
+      ({ opSepoliaClient }) => opSepoliaClient.getBlockNumber()
+    )
+  ]);
 
   return context.json({
     status: 'ok',
     service: 'indoraxx-api',
     database: databaseResult.rows[0]?.current_database ?? null,
     network: INDORAXX_CONFIG.network.name,
-    chainId: INDORAXX_CONFIG.network.chainId
+    chainId: INDORAXX_CONFIG.network.chainId,
+    blockNumber: blockNumber.toString()
   });
 });
 
@@ -88,9 +95,7 @@ app.get('/api/auth/me', async (context) => {
     });
   } catch {
     return context.json(
-      {
-        error: 'Authentication required'
-      },
+      { error: 'Authentication required' },
       401
     );
   }
@@ -126,6 +131,38 @@ app.post('/api/auth/synchronize', async (context) => {
         : 401;
 
     return context.json({ error: message }, status);
+  }
+});
+
+app.get('/api/wallet/onchain', async (context) => {
+  try {
+    const identity = await verifyDynamicAccessToken(
+      context.req.header('Authorization')
+    );
+
+    const account = await getAccountWallet(
+      identity.dynamicUserId
+    );
+
+    if (!account) {
+      return context.json(
+        { error: 'Account synchronization is required' },
+        409
+      );
+    }
+
+    const balances = await readOnchainBalances(
+      account.walletAddress
+    );
+
+    return context.json({ balances });
+  } catch (error) {
+    console.error('[indoraxx-api] on-chain balance read failed', error);
+
+    return context.json(
+      { error: 'Unable to read OP Sepolia balances' },
+      502
+    );
   }
 });
 
