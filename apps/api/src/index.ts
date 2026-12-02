@@ -9,6 +9,7 @@ import {
   synchronizeAccount
 } from './database/accounts.js';
 import { database } from './database/client.js';
+import { handleDynamicWebhook } from './webhooks/dynamic.js';
 
 const app = new Hono();
 
@@ -75,6 +76,98 @@ app.get('/api/config', (context) => {
     }
   });
 });
+
+app.post(
+  '/api/webhooks/dynamic',
+  handleDynamicWebhook
+);
+
+app.get(
+  '/api/owner/treasury-automation',
+  async (context) => {
+    try {
+      const identity =
+        await verifyDynamicAccessToken(
+          context.req.header('Authorization')
+        );
+
+      const ownerDynamicUserId =
+        process.env
+          .OWNER_DYNAMIC_USER_ID
+          ?.trim();
+
+      if (
+        !ownerDynamicUserId ||
+        identity.dynamicUserId !==
+          ownerDynamicUserId
+      ) {
+        return context.json(
+          { error: 'Owner access required' },
+          403
+        );
+      }
+
+      const result = await database.query<{
+        wallet_id: string;
+        public_key: string;
+        chain: string;
+        status: 'ACTIVE' | 'REVOKED';
+        delegated_at: Date;
+        revoked_at: Date | null;
+      }>(
+        `
+          SELECT
+            wallet_id,
+            public_key,
+            chain,
+            status,
+            delegated_at,
+            revoked_at
+          FROM treasury_delegations
+          WHERE dynamic_user_id = $1
+          ORDER BY updated_at DESC
+          LIMIT 1
+        `,
+        [identity.dynamicUserId]
+      );
+
+      const delegation = result.rows[0];
+
+      return context.json({
+        automation: delegation
+          ? {
+              configured: true,
+              walletId:
+                delegation.wallet_id,
+              walletAddress:
+                delegation.public_key,
+              chain:
+                delegation.chain,
+              status:
+                delegation.status,
+              delegatedAt:
+                delegation
+                  .delegated_at
+                  .toISOString(),
+              revokedAt:
+                delegation.revoked_at
+                  ?.toISOString() ?? null
+            }
+          : {
+              configured: false,
+              status: null
+            }
+      });
+    } catch {
+      return context.json(
+        {
+          error: 'Authentication required'
+        },
+        401
+      );
+    }
+  }
+);
 
 app.get('/api/auth/me', async (context) => {
   try {
