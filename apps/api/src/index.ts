@@ -1,0 +1,167 @@
+import { serve } from '@hono/node-server';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { INDORAXX_CONFIG } from '@indoraxx/shared';
+import { verifyDynamicAccessToken } from './auth/dynamic.js';
+import {
+  getAccountWallet,
+  synchronizeAccount
+} from './database/accounts.js';
+import { database } from './database/client.js';
+
+const app = new Hono();
+
+const allowedOrigins = (process.env.CORS_ORIGINS ?? '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(
+  '/api/*',
+  cors({
+    origin: (origin) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return origin;
+      }
+
+      return '';
+    },
+    allowHeaders: [
+      'Authorization',
+      'Content-Type',
+      'Idempotency-Key'
+    ],
+    allowMethods: ['GET', 'POST', 'OPTIONS']
+  })
+);
+
+app.get('/api/health', async (context) => {
+  const databaseResult = await database.query<{
+    current_database: string;
+  }>('SELECT current_database()');
+
+  return context.json({
+    status: 'ok',
+    service: 'indoraxx-api',
+    database: databaseResult.rows[0]?.current_database ?? null,
+    network: INDORAXX_CONFIG.network.name,
+    chainId: INDORAXX_CONFIG.network.chainId
+  });
+});
+
+app.get('/api/config', (context) => {
+  return context.json({
+    network: {
+      name: INDORAXX_CONFIG.network.name,
+      chainId: INDORAXX_CONFIG.network.chainId
+    },
+    token: {
+      symbol: INDORAXX_CONFIG.token.symbol,
+      contractAddress:
+        INDORAXX_CONFIG.network.usdcContractAddress,
+      decimals: INDORAXX_CONFIG.token.decimals
+    },
+    conversion: {
+      idrPerUsdc:
+        INDORAXX_CONFIG.conversion.idrPerUsdc,
+      feeRate: INDORAXX_CONFIG.conversion.feeRate
+    }
+  });
+});
+
+app.get('/api/auth/me', async (context) => {
+  try {
+    const identity = await verifyDynamicAccessToken(
+      context.req.header('Authorization')
+    );
+
+    const synchronizedAccount = await getAccountWallet(
+      identity.dynamicUserId
+    );
+
+    return context.json({
+      account: {
+        ...identity,
+        synchronized: synchronizedAccount !== null,
+        profile: synchronizedAccount
+      }
+    });
+  } catch {
+    return context.json(
+      {
+        error: 'Authentication required'
+      },
+      401
+    );
+  }
+});
+
+app.post('/api/auth/synchronize', async (context) => {
+  try {
+    const identity = await verifyDynamicAccessToken(
+      context.req.header('Authorization')
+    );
+
+    const body: { walletAddress?: unknown } =
+      await context.req
+        .json<{ walletAddress?: unknown }>()
+        .catch(() => ({}));
+
+    const account = await synchronizeAccount(
+      identity,
+      body.walletAddress
+    );
+
+    return context.json({ account });
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : 'Account synchronization failed';
+
+    const status =
+      message.includes('wallet') ||
+      message.includes('linked')
+        ? 400
+        : 401;
+
+    return context.json({ error: message }, status);
+  }
+});
+
+app.notFound((context) => {
+  return context.json(
+    { error: 'API endpoint not found' },
+    404
+  );
+});
+
+app.onError((error, context) => {
+  console.error('[indoraxx-api]', error);
+
+  return context.json(
+    { error: 'Internal server error' },
+    500
+  );
+});
+
+const port = Number(process.env.PORT ?? 4000);
+
+serve({
+  fetch: app.fetch,
+  port,
+  hostname: '0.0.0.0'
+});
+
+console.log(
+  `[indoraxx-api] listening on 0.0.0.0:${port}`
+);
+
+async function shutdown(signal: string): Promise<void> {
+  console.log(`[indoraxx-api] received ${signal}`);
+  await database.end();
+  process.exit(0);
+}
+
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));

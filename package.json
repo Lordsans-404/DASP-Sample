@@ -1,15 +1,22 @@
 {
   "name": "indoraxx",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "private": true,
-  "description": "INDORAXX — Demo Simulator for IDR crypto paper-trading (no real funds or exchange services)",
+  "description": "INDORAXX cloud conversion application",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
-    "dev": "concurrently -n API,WEB -c cyan,green \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
-    "build": "npm --prefix server run build && npm --prefix client run build",
-    "start": "NODE_ENV=production npm --prefix server run start",
-    "test": "npm --prefix server run test && npm --prefix client run test"
+    "dev:web": "npm run dev --workspace @indoraxx/web",
+    "dev:api": "npm run dev --workspace @indoraxx/api",
+    "dev:worker": "npm run dev --workspace @indoraxx/worker",
+    "build:shared": "npm run build --workspace @indoraxx/shared",
+    "build": "npm run build:shared && npm run build --workspace @indoraxx/api && npm run build --workspace @indoraxx/worker && npm run build --workspace @indoraxx/web",
+    "typecheck": "npm run build:shared && npm run typecheck --workspace @indoraxx/api && npm run typecheck --workspace @indoraxx/worker && npm run typecheck --workspace @indoraxx/web",
+    "test": "npm run test --workspaces --if-present"
   },
-  "devDependencies": {
-    "concurrently": "^9.1.2"
+  "engines": {
+    "node": ">=22"
   }
 }
